@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { Database, FileUp, RefreshCw, Search } from 'lucide-react'
 import { ApiError, get, patch, post } from '../lib/http.ts'
 import { Badge, Dialog, Empty } from '../components/ui.tsx'
+import AdminBanks from './AdminBanks.tsx'
 
 type Batch = {
   id: string; file_name: string; file_hash: string; status: string
@@ -31,6 +32,7 @@ const EMBED_LABEL: Record<string, { text: string; tone: string }> = {
 }
 
 export default function AdminKnowledgePage() {
+  const [tab, setTab] = useState<'materials' | 'banks'>('materials')
   const [caps, setCaps] = useState<Capabilities | null>(null)
   const [batches, setBatches] = useState<Batch[]>([])
   const [preview, setPreview] = useState<Batch | null>(null)
@@ -125,13 +127,23 @@ export default function AdminKnowledgePage() {
           <h1>资料与题库</h1>
           <p>导入数据中台导出的已审核案例（CSV/JSON），确认入库后用于 RAG 检索与出题。</p>
         </div>
-        <label className="btn primary" style={{ cursor: busy ? 'wait' : 'pointer' }}>
-          <FileUp size={14} /> 上传导入文件
-          <input ref={fileRef} type="file" accept=".csv,.json" hidden disabled={busy}
-                 onChange={e => { const f = e.target.files?.[0]; if (f) void upload(f) }} />
-        </label>
+        {tab === 'materials' && (
+          <label className="btn primary" style={{ cursor: busy ? 'wait' : 'pointer' }}>
+            <FileUp size={14} /> 上传导入文件
+            <input ref={fileRef} type="file" accept=".csv,.json" hidden disabled={busy}
+                   onChange={e => { const f = e.target.files?.[0]; if (f) void upload(f) }} />
+          </label>
+        )}
       </div>
 
+      <div className="login-tabs" style={{ maxWidth: 220, marginBottom: 14 }}>
+        <button className={tab === 'materials' ? 'on' : ''} onClick={() => setTab('materials')}>资料</button>
+        <button className={tab === 'banks' ? 'on' : ''} onClick={() => setTab('banks')}>题库</button>
+      </div>
+
+      {tab === 'banks' && <AdminBanks />}
+
+      {tab === 'materials' && (<>
       {error && <div className="alert error" role="alert">{error}</div>}
       {embeddingNotice && <div className="alert info">{embeddingNotice}</div>}
 
@@ -227,6 +239,7 @@ export default function AdminKnowledgePage() {
           </div>
         )}
       </section>
+      </>)}
 
       {preview && (
         <Dialog title={`导入预览：${preview.file_name}`} onClose={() => setPreview(null)} wide>

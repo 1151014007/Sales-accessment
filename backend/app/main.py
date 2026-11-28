@@ -12,7 +12,11 @@ from app.core.clock import Clock
 from app.core.config import get_settings
 from app.core.db import Database
 from app.core.router import router as settings_router
+from app.jobs.router import router as jobs_router
+from app.jobs.worker import default_chat
 from app.knowledge.router import router as knowledge_router
+from app.questions.router import admin_router as banks_admin_router
+from app.questions.router import learner_router as banks_learner_router
 
 
 def default_embedder(cfg):
@@ -24,13 +28,15 @@ def default_embedder(cfg):
     return None
 
 
-def create_app(cfg=None, db=None, clock=None, embedder=...):
+def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
     cfg = cfg or get_settings()
     cfg.validate_runtime()
     database = db or Database(cfg.database_url)
     time_source = clock or Clock()
     if embedder is ...:
         embedder = default_embedder(cfg)
+    if chat is ...:
+        chat = default_chat(cfg)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -41,6 +47,7 @@ def create_app(cfg=None, db=None, clock=None, embedder=...):
     app = FastAPI(title="电商导购培训平台", version="0.1.0", lifespan=lifespan)
     app.state.settings, app.state.db, app.state.clock = cfg, database, time_source
     app.state.embedder = embedder
+    app.state.chat = chat
     app.add_middleware(
         CORSMiddleware, allow_origins=cfg.cors_origins.split(","), allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -87,6 +94,9 @@ def create_app(cfg=None, db=None, clock=None, embedder=...):
     app.include_router(auth_router)
     app.include_router(settings_router)
     app.include_router(knowledge_router)
+    app.include_router(banks_admin_router)
+    app.include_router(banks_learner_router)
+    app.include_router(jobs_router)
     return app
 
 
