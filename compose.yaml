@@ -1,0 +1,20 @@
+﻿name: ecommerce-sales-training
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-training}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run backend/scripts/configure_local.py first}
+      POSTGRES_DB: ${POSTGRES_DB:-sales_training}
+    ports:
+      - "127.0.0.1:${DB_PORT:-15437}:5432"
+    volumes:
+      - training-db:/var/lib/postgresql/data
+      - ./scripts/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-training} -d ${POSTGRES_DB:-sales_training}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+volumes:
+  training-db:
