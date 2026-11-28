@@ -74,3 +74,22 @@
 - GitHub Actions CI 未在本机执行（仓库含 `.github/workflows/ci.yml`，供远端运行）。
 - 真实 Tavily 搜索调用未执行（缺 Key）。
 - 生产 HTTPS/COOKIE_SECURE 场景未验证（本地开发配置）。
+
+## 9. 第二轮修复（Codex 验收 R01–R09，提交 fb3b036）
+
+| 项 | 修复 | 验证命令与结果 |
+| --- | --- | --- |
+| R01 worker 入口 | compose/README/operations 统一为 `python -m app.jobs.worker`（新增 `--drain`）；容器 worker 实测 running | `docker compose ps`（worker Up）；`pwsh scripts/verify_worker_docker.ps1` → `state=failed error_code=chat_unavailable ai_calls=0`、`PROBE OK`（真实容器入口消费探针任务、零外发、探针库已删） |
+| R02 交卷时序 | ExamTaking 重写：draftRef 同步镜像 + 在途保存队列；交卷前 flush 全部未保存修改并等待；失败/冲突保留本地输入并阻止交卷 | `npm test` 12 passed（新增慢网顺序/失败保留/失焦保存）；`node review/probe_exam_submit.cjs` → `result: not_reproduced`（exit 0） |
+| R03 同事务入队 | `JobService.enqueue(session,…)` 事务内入队；chat/approve/regenerate/generate/commit 全部同事务；新增 `enqueue_detached` 仅供脚本 | 产品回归 `test_chat_job_not_visible_before_commit_and_no_orphan_on_rollback` 等；Codex 原套件 8 passed |
+| R04 派发前预算 | `prepare_dispatch` 事务内 advisory lock + 云开关/次数/token 原子核查（覆盖排队任务与 embedding/search/二阶段 LLM）；未配置模型不预留账本 | 回归 `test_call_limit_cannot_be_bypassed_by_prequeued_jobs`、`test_cloud_switch_off_blocks_dispatch`、`test_budget_resets_next_day` 全过 |
+| R05 索引链路 | commit 同事务入队 `embed_knowledge`（queued）；新增 `POST /admin/knowledge/reindex`（含 keyword 升级）与 UI 按钮；handler 按快照 ID+版本分批、检查点保留；检索按 `embedding_model` 隔离离线/真实向量 | 回归 `test_new_import_reaches_vector_indexing`、`test_reindex_endpoint_rebuilds_keyword_and_failed`、`test_retriever_does_not_mix_embedding_models` 全过 |
+| R06 空库扩展 | conftest 建表前 `CREATE EXTENSION IF NOT EXISTS vector`；CI 先建扩展+先迁移后测试 | 全新库 `sales_training_fresh_init_test`：扩展 0→迁移后 1→`pytest -q` 132 passed→库已删 |
+| R07 搜索脱敏 | 新增 `app/chat/sanitize.py` 确定性脱敏（手机/座机/邮箱/身份证/订单号/联系人标注/长数字/长标识）；无安全查询返回 ok=False → `web_status=blocked` 不外发 | 回归参数化 3 例 + `test_search_blocked_when_query_unsafe` + Codex 用例全过 |
+| R08 unknown 记账 | 二阶段 LLM/向量/搜索统一按 uncertain 分类 unknown；二阶段成功响应先持久化再解析；中断降级回复但账本保留 unknown | 回归 `test_advice_timeout_remains_an_unknown_paid_call`、`test_embedding_interrupt_keeps_unknown_and_reply_continues`、`test_search_timeout_keeps_unknown_ledger` 全过 |
+| R09 smoke 账本 | 外发前 reserve 落盘（sent+dispatched 条目）+ 锁文件互斥 + 原子替换写；中断保留 unknown；新增 `--only-search` 只补搜索 | 回归 `test_smoke_records_dispatch_before_process_interruption`、`test_smoke_only_search_does_not_consume_text_budget` 全过；真实账本未新增（文本1/向量1/搜索0） |
+
+复跑汇总（修复后）：`pytest -q` 132 passed；Codex review 套件 8 passed；`ruff` 全绿；`alembic check` 无漂移；
+`npm test` 12 passed；`npm run build` 成功；隔离库 E2E `pwsh scripts/run-e2e-host.ps1` 9 passed（业务库零改动）；
+浏览器交卷探针 not_reproduced；Docker worker 探针 PROBE OK；`verify_release` 全 OK。
+E2E 已迁移到独立 `sales_training_e2e_test` 库（重建+迁移+种子），不再触碰业务库演示数据。

@@ -73,12 +73,16 @@ cd frontend
 npm test                            # vitest（jsdom）
 npm run build                       # tsc -b && vite build
 
-# 浏览器端到端（本机 Edge 通道；离线确定性 Provider 替身驱动 AI 任务）
+# 浏览器端到端（独立 sales_training_e2e_test 库：重建+迁移+种子，业务库零改动；离线替身驱动 AI 任务）
 pwsh scripts/run-e2e-host.ps1
 
 # 真实云小样（显式执行、账本 .local/cloud-ledger.json、上限 文本4/向量2/搜索1）
 cd backend && uv run python -m scripts.smoke_cloud          # 1 向量 + 1 文本
 cd backend && uv run python -m scripts.smoke_cloud --search # 需 TAVILY_API_KEY，缺失时如实标记
+cd backend && uv run python -m scripts.smoke_cloud --only-search  # 补 Key 后只补搜索，不重复消费文本/向量
+
+# Docker 真实 worker 消费链路离线集成检查（独立探针库、Key 置空、零外发）
+pwsh scripts/verify_worker_docker.ps1
 
 # 备份 / 恢复演练（恢复到独立 sales_training_restore_test，不覆盖业务库）
 cd backend && uv run python -m scripts.backup backup
