@@ -1,4 +1,4 @@
-﻿"""资料管理服务：预览、幂等提交、维护与向量索引。"""
+"""资料管理服务：预览、幂等提交、维护与向量索引。"""
 from pathlib import Path
 from uuid import UUID
 
@@ -202,6 +202,8 @@ class KnowledgeService:
             item.embedding = vec
             item.embedding_model = getattr(embedder, "model", "")
             item.embedding_status = "done"
+            # 索引与内容版本绑定：检索只信任匹配当前版本的向量
+            item.embedding_version = item.version
             done += 1
         return done
 

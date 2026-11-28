@@ -53,8 +53,10 @@ class KnowledgeItem(Base):
     version: Mapped[int] = mapped_column(Integer, default=1)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(1024), nullable=True)
     embedding_model: Mapped[str] = mapped_column(String(80), default="")
-    # pending=等待索引 done=已索引 failed=索引失败(保留旧向量) keyword=未配置向量降级
-    embedding_status: Mapped[str] = mapped_column(String(16), default="pending")
+    # 向量对应的内容版本；检索仅信任 embedding_version == version 的索引
+    embedding_version: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    # pending=等待索引 queued=已入队 done=已索引 failed=索引失败(保留旧向量) keyword=未配置向量降级
+    embedding_status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(),
                                                  onupdate=func.now())

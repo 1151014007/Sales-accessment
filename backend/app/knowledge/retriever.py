@@ -49,7 +49,9 @@ class Retriever:
                     select(KnowledgeItem, distance.label("dist"))
                     .where(KnowledgeItem.status == "active",
                            KnowledgeItem.embedding.isnot(None),
-                           KnowledgeItem.embedding_model == model)
+                           KnowledgeItem.embedding_model == model,
+                           # 只信任与当前内容版本一致的索引；旧向量不得命中新内容
+                           KnowledgeItem.embedding_version == KnowledgeItem.version)
                     .order_by(distance)
                     .limit(limit)
                 )

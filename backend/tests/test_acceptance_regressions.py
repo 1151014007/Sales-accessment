@@ -19,7 +19,8 @@ from tests.test_ai_jobs import cloud, make_worker  # noqa: F401  (fixture/helper
 from tests.test_exam_papers import (approve, apply_exam, evidence_of, exam_env,  # noqa: F401
                                     subjective_payload)
 from tests.test_question_bank import create_bank, seed_items
-from tests.test_sales_chat import chat_env, new_session, send_message  # noqa: F401
+from tests.test_sales_chat import (chat_env, new_session, seed_chat_knowledge,  # noqa: F401
+                                   send_message)
 
 
 # --- R01：worker 真实入口 ---------------------------------------------------
@@ -506,3 +507,114 @@ async def test_smoke_only_search_does_not_consume_text_budget(settings, tmp_path
     ledger = json.loads(ledger_file.read_text(encoding="utf-8"))
     assert ledger["text"]["sent"] == 0 and ledger["embedding"]["sent"] == 0
     assert ledger["search"]["sent"] == 0  # 未配置 Key：不发送，仅记录 not_configured
+
+
+# --- R05 round2: index write-back and retrieval must match content version ---
+
+async def test_embedding_cannot_overwrite_a_newer_knowledge_version(cloud):
+    """An in-flight v1 embedding must not overwrite a v2 row edited mid-request."""
+    from app.jobs.service import JobService
+    from app.jobs.worker import Worker
+    from app.knowledge.models import KnowledgeItem
+
+    items = await seed_chat_knowledge(cloud.db)
+    item_id = UUID(items[0]["id"])
+    async with cloud.db.session() as session:
+        item = await session.get(KnowledgeItem, item_id)
+        item.embedding = [0.0, 1.0] + [0.0] * 1022
+        item.embedding_model = "offline-version-probe"
+        item.embedding_status = "queued"
+
+    class EditWhileEmbedding:
+        model = "offline-version-probe"
+
+        async def embed(self, texts):
+            async with cloud.db.session() as session:
+                row = await session.get(KnowledgeItem, item_id)
+                row.answer = "admin edited content while embedding in flight"
+                row.version = 2
+                row.embedding_status = "pending"
+            return [[1.0] + [0.0] * 1023]
+
+    me = (await cloud.client.get("/api/v1/auth/me")).json()
+    jobs = JobService(cloud.db, cloud.cfg, cloud.clock)
+    async with cloud.db.session() as session:
+        await jobs.enqueue(session, UUID(me["id"]), "embed_knowledge", {
+            "item_ids": [str(item_id)], "versions": {str(item_id): 1},
+        }, f"round2-version-race-{uuid4().hex[:6]}")
+    await Worker(cloud.db, cloud.cfg, cloud.clock,
+                 chat=cloud.chat, embedder=EditWhileEmbedding()).run_once()
+    async with cloud.db.session() as session:
+        row = await session.get(KnowledgeItem, item_id)
+        assert row.version == 2
+        assert row.embedding_status != "done", (
+            "An embedding of version 1 marked the already-edited version 2 as done")
+        assert row.embedding[0] != 1.0, "A stale vector overwrote the current knowledge row"
+
+
+async def test_changed_knowledge_is_not_retrieved_using_the_previous_vector(cloud):
+    """Edited-but-not-reindexed content must not be recalled by its stale vector."""
+    from app.contracts import Actor
+    from app.knowledge.models import KnowledgeItem
+    from app.knowledge.retriever import Retriever
+    from app.knowledge.service import KnowledgeService
+
+    items = await seed_chat_knowledge(cloud.db)
+    item_id = UUID(items[0]["id"])
+    vector = [1.0] + [0.0] * 1023
+    async with cloud.db.session() as session:
+        row = await session.get(KnowledgeItem, item_id)
+        row.embedding = vector
+        row.embedding_model = "offline-version-probe"
+        row.embedding_status = "done"
+        row.embedding_version = row.version
+    me = (await cloud.client.get("/api/v1/auth/me")).json()
+    admin = Actor(UUID(me["id"]), "admin")
+    service = KnowledgeService(cloud.db, cloud.cfg, cloud.clock, embedder=object())
+    await service.patch_item(admin, item_id, {
+        "expected_version": 1, "question": "new stored-value member rules",
+        "answer": "admin replaced the topic entirely", "category": "",
+    })
+    outcome = await Retriever(cloud.db, cloud.cfg).search_with_mode(
+        "old return question", qvec=vector, model="offline-version-probe")
+    assert all(e.id != str(item_id) for e in outcome.evidence), (
+        "The old vector returns the new, unindexed content as a semantic match")
+
+
+async def test_reindex_after_edit_restores_vector_match(cloud):
+    """After reindex the new version vector participates again (degrade is recoverable)."""
+    from app.contracts import Actor
+    from app.knowledge.models import KnowledgeItem
+    from app.knowledge.retriever import Retriever
+    from app.knowledge.service import KnowledgeService
+    from app.jobs.worker import Worker
+
+    items = await seed_chat_knowledge(cloud.db)
+    item_id = UUID(items[0]["id"])
+    embedder = FakeEmbedder()
+    me = (await cloud.client.get("/api/v1/auth/me")).json()
+    admin = Actor(UUID(me["id"]), "admin")
+    service = KnowledgeService(cloud.db, cloud.cfg, cloud.clock, embedder=embedder)
+    await service.patch_item(admin, item_id, {
+        "expected_version": 1, "answer": "edited return policy: nine days"})
+    async with cloud.db.session() as session:
+        row = await session.get(KnowledgeItem, item_id)
+        assert row.embedding_status == "pending"
+    old_vec = (await embedder.embed(["edited return policy: nine days"]))[0]
+    before = await Retriever(cloud.db, cloud.cfg, embedder=embedder).search_with_mode(
+        "edited return policy", qvec=old_vec, model=embedder.model)
+    assert all(e.id != str(item_id) for e in before.evidence if before.mode == "vector"), (
+        "stale vector must not hit edited content before reindex")
+    headers = {"X-CSRF-Token": cloud.client.cookies["training_csrf"]}
+    cloud.app.state.embedder = embedder  # reindex endpoint uses app state embedder
+    reindex = await cloud.client.post("/api/v1/admin/knowledge/reindex", headers=headers,
+                                      json={"item_ids": [str(item_id)]})
+    assert reindex.status_code == 200
+    await Worker(cloud.db, cloud.cfg, cloud.clock, chat=cloud.chat, embedder=embedder).run_once()
+    after = await Retriever(cloud.db, cloud.cfg, embedder=embedder).search_with_mode(
+        "edited return policy", qvec=old_vec, model=embedder.model)
+    assert after.mode == "vector"
+    assert any(e.id == str(item_id) for e in after.evidence)
+    async with cloud.db.session() as session:
+        row = await session.get(KnowledgeItem, item_id)
+        assert row.embedding_version == row.version and row.embedding_status == "done"

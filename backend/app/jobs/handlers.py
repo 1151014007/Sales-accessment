@@ -229,7 +229,9 @@ async def handle_embed_knowledge(ctx, lease, job: AIJob):
 
     indexed = 0
     failed_ids: list[str] = []
+    skipped_stale = 0
     unknown = False
+    versions = {str(i.id): i.version for i in targets}
     for start in range(0, len(targets), 16):
         chunk = targets[start:start + 16]
         texts = [f"{item.question}\n{item.answer}" for item in chunk]
@@ -241,20 +243,25 @@ async def handle_embed_knowledge(ctx, lease, job: AIJob):
             vectors = await embedder.embed(texts)
         except ValueError:
             await service.resolve_call(lease, call_id, "failed")
-            failed_ids.extend(str(i.id) for i in chunk)
-            await _mark_embedding(ctx, chunk, "failed")
+            applied, stale = await _mark_embedding(ctx, chunk, versions, "failed")
+            failed_ids.extend(str(i.id) for i in chunk[:applied])
+            skipped_stale += stale
             continue
         except Exception:  # 超时/断连：未知结果，保留可核对
             await service.resolve_call(lease, call_id, "unknown")
             unknown = True
-            await _mark_embedding(ctx, chunk, "failed")
-            failed_ids.extend(str(i.id) for i in chunk)
+            applied, stale = await _mark_embedding(ctx, chunk, versions, "failed")
+            failed_ids.extend(str(i.id) for i in chunk[:applied])
+            skipped_stale += stale
             continue
         await service.resolve_call(lease, call_id, "succeeded")
-        ok, chunk_failed = await _store_embeddings(ctx, chunk, vectors, embedder)
-        indexed += ok
+        done, chunk_failed, stale = await _store_embeddings(ctx, chunk, vectors, embedder,
+                                                            versions)
+        indexed += done
         failed_ids.extend(chunk_failed)
-    result = {"indexed": indexed, "failed": len(failed_ids), "total": len(targets)}
+        skipped_stale += stale
+    result = {"indexed": indexed, "failed": len(failed_ids), "total": len(targets),
+              "skipped_stale": skipped_stale}
     if unknown:
         await service.finish(lease, "needs_check", result,
                              error_code="provider_result_unknown",
@@ -266,38 +273,70 @@ async def handle_embed_knowledge(ctx, lease, job: AIJob):
         await service.finish(lease, "succeeded", result)
 
 
-async def _mark_embedding(ctx, items, status: str):
+async def _mark_embedding(ctx, items, versions: dict, status: str) -> tuple[int, int]:
+    """条件标记：仅作用于快照版本且仍 queued 的行；新版本不被旧请求覆盖。"""
+    from sqlalchemy import update
+
     from app.knowledge.models import KnowledgeItem
 
+    applied = stale = 0
     async with ctx.db.session() as session:
         for item in items:
-            row = await session.get(KnowledgeItem, item.id)
-            if row is not None:
-                row.embedding_status = status
+            expected = versions.get(str(item.id), item.version)
+            result = await session.execute(
+                update(KnowledgeItem)
+                .where(KnowledgeItem.id == item.id,
+                       KnowledgeItem.version == expected,
+                       KnowledgeItem.embedding_status == "queued")
+                .values(embedding_status=status))
+            if result.rowcount:
+                applied += 1
+            else:
+                stale += 1
+    return applied, stale
 
 
-async def _store_embeddings(ctx, items, vectors, embedder):
-    """校验并写入向量；返回 (成功条数, 失败ID列表)；失败条目保留旧向量并标记 failed。"""
+async def _store_embeddings(ctx, items, vectors, embedder, versions: dict):
+    """条件写回向量：事务内比较内容版本与 queued 状态。
+
+    版本已变化（外发期间被编辑）时不写入向量、不改状态，计入 skipped_stale；
+    成功写回同时记录 embedding_version，使检索只信任匹配当前内容的索引。
+    返回 (done, failed_ids, skipped_stale)。
+    """
+    from sqlalchemy import update
+
+    from app.knowledge.models import KnowledgeItem
     from app.providers.embeddings import validate_embedding
 
     done = 0
     failed: list[str] = []
+    stale = 0
     async with ctx.db.session() as session:
         for item, vec in zip(items, vectors):
-            row = await session.get(type(item), item.id)
-            if row is None:
-                continue
+            expected = versions.get(str(item.id), item.version)
+            base = (update(KnowledgeItem)
+                    .where(KnowledgeItem.id == item.id,
+                           KnowledgeItem.version == expected,
+                           KnowledgeItem.embedding_status == "queued"))
             try:
                 validate_embedding(vec, ctx.cfg.text_embedding_dimension)
             except ValueError:
-                row.embedding_status = "failed"
-                failed.append(str(row.id))
+                result = await session.execute(base.values(embedding_status="failed"))
+                if result.rowcount:
+                    failed.append(str(item.id))
+                else:
+                    stale += 1
                 continue
-            row.embedding = vec
-            row.embedding_model = getattr(embedder, "model", "")
-            row.embedding_status = "done"
-            done += 1
-    return done, failed
+            result = await session.execute(
+                base.values(embedding=vec,
+                            embedding_model=getattr(embedder, "model", ""),
+                            embedding_status="done",
+                            embedding_version=expected))
+            if result.rowcount:
+                done += 1
+            else:
+                stale += 1
+    return done, failed, stale
 
 
 HANDLERS = {

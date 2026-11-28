@@ -38,10 +38,18 @@ export default function ExamTakingPage() {
   // 本地未保存输入（保存失败/冲突时保留，不丢用户内容）
   const [draft, setDraft] = useState<Record<string, Draft>>({})
   const draftRef = useRef<Record<string, Draft>>({})
-  const pendingRef = useRef<Map<string, Promise<void>>>(new Map())
+  // 修订序号：rev=最新本地版本；dirty=未确认版本；confirmed=服务端已确认版本
+  const revRef = useRef<Record<string, number>>({})
+  const dirtyRevRef = useRef<Record<string, number>>({})
+  const confirmedRevRef = useRef<Record<string, number>>({})
+  const retryRef = useRef<Record<string, number>>({})
+  const terminalRef = useRef<Set<string>>(new Set())
+  const inflightRef = useRef<Map<string, Promise<void>>>(new Map())
   const versionRef = useRef(0)
 
   const setLocal = (questionId: string, patch: Draft) => {
+    revRef.current[questionId] = (revRef.current[questionId] || 0) + 1
+    dirtyRevRef.current[questionId] = revRef.current[questionId]
     draftRef.current = {
       ...draftRef.current,
       [questionId]: { ...draftRef.current[questionId], ...patch },
@@ -67,60 +75,86 @@ export default function ExamTakingPage() {
 
   useEffect(() => { void load() }, [load])
 
-  const saveOne = useCallback((questionId: string) => {
-    if (pendingRef.current.has(questionId)) return pendingRef.current.get(questionId)!
-    const body = draftRef.current[questionId]
-    if (!body) return Promise.resolve()
-    const promise = (async () => {
-      try {
-        const result = await put<{ paper_version: number }>(`/exams/${paperId}/answers`, {
-          expected_version: versionRef.current,
-          answers: [{ question_id: questionId, ...body }],
-        })
-        versionRef.current = result.paper_version
-        setSaveError('')
+  /** 单题保存：携带本次修订序号；仅当该序号仍是最新时才清除 dirty。 */
+  const doSave = useCallback(async (questionId: string) => {
+    const rev = dirtyRevRef.current[questionId]
+    const body = { ...draftRef.current[questionId] }
+    if (rev === undefined || !body) return
+    try {
+      const result = await put<{ paper_version: number }>(`/exams/${paperId}/answers`, {
+        expected_version: versionRef.current,
+        answers: [{ question_id: questionId, ...body }],
+      })
+      versionRef.current = result.paper_version
+      confirmedRevRef.current[questionId] = rev
+      retryRef.current[questionId] = 0
+      // 仅清除已被确认的那一版；在途期间的新输入保留并继续排队
+      if (dirtyRevRef.current[questionId] === rev) {
         delete draftRef.current[questionId]
+        delete dirtyRevRef.current[questionId]
         setDraft({ ...draftRef.current })
-        setView(v => v && {
-          ...v,
-          paper: {
-            ...v.paper, paper_version: result.paper_version,
-            status: v.paper.status === 'ready' ? 'answering' : v.paper.status,
-          },
-          questions: v.questions.map(q => q.id === questionId
-            ? { ...q, saved_answer: body.answer ?? q.saved_answer, saved_text: body.text_answer ?? q.saved_text }
-            : q),
-        })
-      } catch (e) {
-        if (e instanceof ApiError && e.code === 'version_conflict') {
-          // 刷新最新试卷，但保留本地未保存输入（用户内容优先）
-          const fresh = await load()
-          if (fresh) versionRef.current = fresh.paper.paper_version
-          setNotice('答案版本已在别处更新；已保留你的本地输入，请再次点击保存或交卷。')
-          setSaveError('存在未保存的修改（版本冲突），交卷前会重试保存。')
-        } else if (e instanceof ApiError && e.code === 'paper_locked') {
-          setSaveError('试卷已交卷或已结束，本次修改无法保存；已保留你的本地输入。')
-        } else {
-          setSaveError(`保存失败：${e instanceof ApiError ? e.message : '网络错误'}；已保留本地输入，交卷前将重试。`)
-        }
-      } finally {
-        pendingRef.current.delete(questionId)
       }
-    })()
-    pendingRef.current.set(questionId, promise)
-    return promise
+      setSaveError('')
+      setView(v => v && {
+        ...v,
+        paper: {
+          ...v.paper, paper_version: result.paper_version,
+          status: v.paper.status === 'ready' ? 'answering' : v.paper.status,
+        },
+        questions: v.questions.map(q => q.id === questionId
+          ? { ...q, saved_answer: body.answer ?? q.saved_answer, saved_text: body.text_answer ?? q.saved_text }
+          : q),
+      })
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'version_conflict') {
+        const fresh = await load()
+        if (fresh) versionRef.current = fresh.paper.paper_version
+        retryRef.current[questionId] = (retryRef.current[questionId] || 0) + 1
+        if ((retryRef.current[questionId] || 0) <= 2) {
+          setNotice('答案版本已在别处更新；已保留你的本地输入并将重试保存。')
+        } else {
+          setSaveError('存在未保存的修改（版本反复冲突），请重试保存后再交卷。')
+        }
+      } else if (e instanceof ApiError && e.code === 'paper_locked') {
+        terminalRef.current.add(questionId)
+        setSaveError('试卷已交卷或已结束，本次修改无法保存；已保留你的本地输入。')
+      } else {
+        setSaveError(`保存失败：${e instanceof ApiError ? e.message : '网络错误'}；已保留本地输入，交卷前将重试。`)
+      }
+    }
   }, [paperId, load])
+
+  /** 在途保存完成后若仍有更新版本未确认，链式补存。 */
+  const ensureSave = useCallback((questionId: string): Promise<void> => {
+    const existing = inflightRef.current.get(questionId)
+    if (existing) return existing
+    const promise = (async () => {
+      await doSave(questionId)
+    })().finally(() => {
+      inflightRef.current.delete(questionId)
+      const dirty = dirtyRevRef.current[questionId] ?? 0
+      const confirmed = confirmedRevRef.current[questionId] ?? 0
+      if (dirty > confirmed && !terminalRef.current.has(questionId)) {
+        void ensureSave(questionId)
+      }
+    })
+    inflightRef.current.set(questionId, promise)
+    return promise
+  }, [doSave])
 
   const submit = async (confirm: boolean) => {
     setError(''); setNotice('')
     setFlushing(true)
     try {
-      // 交卷前：触发所有未保存修改并等待全部在途保存结束
-      for (const questionId of Object.keys(draftRef.current)) {
-        if (!pendingRef.current.has(questionId)) saveOne(questionId)
+      // 交卷前排空：直到所有最新修订都得到服务端确认（或有明确失败）
+      for (let guard = 0; guard < 8; guard++) {
+        const dirtyKeys = Object.keys(dirtyRevRef.current)
+          .filter(k => !terminalRef.current.has(k))
+        if (dirtyKeys.length === 0 && inflightRef.current.size === 0) break
+        dirtyKeys.forEach(k => ensureSave(k))
+        await Promise.allSettled([...inflightRef.current.values()])
       }
-      await Promise.allSettled([...pendingRef.current.values()])
-      if (Object.keys(draftRef.current).length > 0) {
+      if (Object.keys(dirtyRevRef.current).length > 0) {
         setError('仍有答案保存失败（见上方提示）。已保留你的输入，请重试保存后再交卷。')
         return
       }
@@ -251,7 +285,7 @@ export default function ExamTakingPage() {
                               background: isCorrect ? 'var(--green-soft)' : chosen ? 'var(--accent-soft)' : undefined,
                             }}
                             disabled={!editable || flushing}
-                            onClick={() => { setLocal(q.id, { answer: k }); void saveOne(q.id) }}>
+                            onClick={() => { setLocal(q.id, { answer: k }); void ensureSave(q.id) }}>
                       <strong style={{ marginRight: 8 }}>{k}</strong>{q.options?.[k]}
                       {isCorrect && <CheckCircle2 size={14} color="var(--green)" style={{ marginLeft: 8 }} />}
                       {isWrongPick && <XCircle size={14} color="var(--red)" style={{ marginLeft: 8 }} />}
@@ -268,11 +302,10 @@ export default function ExamTakingPage() {
                           placeholder="请结合公司案例说明处理思路、条件差异与需要确认的事项…"
                           value={draft[q.id]?.text_answer ?? q.saved_text ?? ''}
                           onChange={e => setLocal(q.id, { text_answer: e.target.value })}
-                          onBlur={e => {
-                            const local = draft[q.id]?.text_answer
-                            if (local !== undefined && local !== (q.saved_text || '')) {
-                              void saveOne(q.id)
-                            }
+                          onBlur={() => {
+                            const dirty = dirtyRevRef.current[q.id] ?? 0
+                            const confirmed = confirmedRevRef.current[q.id] ?? 0
+                            if (dirty > confirmed) void ensureSave(q.id)
                           }} />
                 {view.decision && (
                   <div className="small muted">
