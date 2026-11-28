@@ -108,6 +108,12 @@ class EligibilityService:
             if now < retry_at:
                 result.reasons.append("retake_wait")
                 blockers.append(retry_at)
+        passed = await session.scalar(
+            select(func.count()).select_from(ExamDecision).where(
+                ExamDecision.user_id == user_id, ExamDecision.verdict == "passed"))
+        if passed:
+            # 首版不默认允许已通过者重复申请最终认证
+            result.reasons.append("already_passed")
         return result
 
     def _finalize(self, result: Eligibility, blockers: list[datetime]) -> Eligibility:

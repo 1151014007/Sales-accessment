@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { CheckCircle2, RefreshCw, XCircle } from 'lucide-react'
-import { ApiError, get, patch, post } from '../lib/http.ts'
+import { ApiError, get, patch, post, put } from '../lib/http.ts'
 import { Badge, Dialog, Empty } from '../components/ui.tsx'
 
 type Application = {
@@ -18,6 +18,10 @@ type PaperDetail = {
   paper: { id: string; status: string; paper_version: number }
   questions: PaperQuestion[]
   job: { id: string; state: string; error_code: string | null } | null
+  answers?: { question_id: string; answer: string | null; text_answer: string | null }[]
+  grades?: { question_id: string; score: string; feedback: string; version: number }[]
+  objective?: { correct_count: number; total_count: number; score: string; max_score: string } | null
+  decision?: { verdict: string; reason: string; total_score: string; decided_at: string } | null
 }
 
 const APP_STATUS: Record<string, { text: string; tone: string }> = {
@@ -44,6 +48,7 @@ export default function AdminExamsPage() {
   const [notice, setNotice] = useState('')
   const [rejecting, setRejecting] = useState<Application | null>(null)
   const [editing, setEditing] = useState<PaperQuestion | null>(null)
+  const [deciding, setDeciding] = useState(false)
 
   const load = useCallback(async () => {
     try {
@@ -201,6 +206,28 @@ export default function AdminExamsPage() {
             )}
             <button className="btn sm" onClick={() => setDetail(null)}>收起</button>
           </div>
+          {detail.objective && (
+            <div className="row" style={{ padding: '8px 12px', borderBottom: '1px solid var(--border)' }}>
+              <strong className="small">客观题系统判分：{detail.objective.score} / {detail.objective.max_score}</strong>
+              <span className="small muted">答对 {detail.objective.correct_count}/{detail.objective.total_count}</span>
+              {detail.grades && (
+                <span className="small muted">主观评分进度 {detail.grades.length}/4</span>
+              )}
+              {detail.decision && (
+                <Badge tone={detail.decision.verdict === 'passed' ? 'green' : 'red'}>
+                  裁决：{detail.decision.verdict === 'passed' ? '通过' : '未通过'} · 总分 {detail.decision.total_score}
+                </Badge>
+              )}
+              {detail.paper.status === 'submitted' && !detail.decision && (
+                <button className="btn sm primary" style={{ marginLeft: 'auto' }}
+                        disabled={(detail.grades?.length ?? 0) < 4}
+                        onClick={() => setDeciding(true)}
+                        title={(detail.grades?.length ?? 0) < 4 ? '完成全部4道主观题评分后才能裁决' : ''}>
+                  <CheckCircle2 size={12} /> 最终裁决
+                </button>
+              )}
+            </div>
+          )}
           {detail.questions.map(q => (
             <div className="list-row" key={q.id} style={{ alignItems: 'flex-start' }}>
               <div style={{ flex: 1, minWidth: 0 }}>
@@ -235,6 +262,11 @@ export default function AdminExamsPage() {
                     <span className="mono" key={i}>来源: {r.source_locator}</span>
                   ))}
                 </div>
+                {['submitted', 'finalized'].includes(detail.paper.status) && (
+                  <LearnerAnswerBlock detail={detail} q={q}
+                                      onReload={() => openPaper(detail.paper.id)}
+                                      onError={setError} />
+                )}
               </div>
               {q.origin === 'generated' && ['preparing', 'draft'].includes(detail.paper.status) && (
                 <button className="btn sm" onClick={() => setEditing(q)}>修订</button>
@@ -248,6 +280,12 @@ export default function AdminExamsPage() {
         <RejectDialog app={rejecting} onClose={() => setRejecting(null)}
                       onDone={async () => { setRejecting(null); await load() }} />
       )}
+      {deciding && detail && (
+        <DecisionDialog paperId={detail.paper.id} paperVersion={detail.paper.paper_version}
+                        gradesCount={detail.grades?.length ?? 0}
+                        onClose={() => setDeciding(false)}
+                        onDone={async () => { setDeciding(false); await openPaper(detail.paper.id); await load() }} />
+      )}
       {editing && detail && (
         <EditQuestionDialog question={editing} paperId={detail.paper.id}
                             paperVersion={detail.paper.paper_version}
@@ -255,6 +293,137 @@ export default function AdminExamsPage() {
                             onSaved={async () => { setEditing(null); await openPaper(detail.paper.id) }} />
       )}
     </div>
+  )
+}
+
+function LearnerAnswerBlock({ detail, q, onReload, onError }: {
+  detail: PaperDetail; q: PaperQuestion
+  onReload: () => Promise<void>; onError: (msg: string) => void
+}) {
+  const saved = detail.answers?.find(a => a.question_id === q.id)
+  const existing = detail.grades?.find(g => g.question_id === q.id)
+  const [score, setScore] = useState(existing?.score ?? '')
+  const [feedback, setFeedback] = useState(existing?.feedback ?? '')
+  const [busy, setBusy] = useState(false)
+  const editable = detail.paper.status === 'submitted' && q.type === 'subjective'
+
+  const saveGrade = async () => {
+    setBusy(true)
+    try {
+      await put(`/admin/exams/${detail.paper.id}/grades`, {
+        grades: [{
+          question_id: q.id, score: Number(score), feedback: feedback.trim(),
+          expected_version: existing?.version ?? 0,
+        }],
+      })
+      await onReload()
+    } catch (e) {
+      onError(e instanceof ApiError ? e.message : '评分失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="card card-pad" style={{ marginTop: 8, background: 'var(--bg-subtle)' }}>
+      <div className="small">
+        <strong>学员作答：</strong>
+        {q.type === 'single_choice'
+          ? (saved?.answer
+            ? <span> 选择 {saved.answer}（正确 {q.correct_option}）
+                {saved.answer === q.correct_option
+                  ? <Badge tone="green">判对</Badge>
+                  : <Badge tone="red">判错</Badge>}</span>
+            : <span className="muted"> 未作答（按 0 分计）</span>)
+          : (saved?.text_answer
+            ? <div style={{ whiteSpace: 'pre-wrap', marginTop: 4 }}>{saved.text_answer}</div>
+            : <span className="muted">未作答（由管理员给分）</span>)}
+      </div>
+      {q.type === 'subjective' && (existing || editable) && (
+        <div style={{ marginTop: 8 }}>
+          {existing && !editable && (
+            <div className="small">
+              <Badge tone="amber">得分 {existing.score}/10</Badge>
+              <span style={{ marginLeft: 8 }}>评语：{existing.feedback}</span>
+            </div>
+          )}
+          {editable && (
+            <div className="stack" style={{ gap: 6 }}>
+              <div className="row">
+                <label className="small muted" htmlFor={`score-${q.id}`}>评分 0-10</label>
+                <input id={`score-${q.id}`} type="number" min={0} max={10} step={0.5}
+                       className="input" style={{ width: 90 }} value={score}
+                       onChange={e => setScore(e.target.value)} />
+                {existing && <Badge tone="green">已评 v{existing.version}</Badge>}
+              </div>
+              <textarea className="textarea" rows={2} placeholder="评语（必填）"
+                        value={feedback} onChange={e => setFeedback(e.target.value)} />
+              <div className="row">
+                <button className="btn sm primary" disabled={busy || !score || !feedback.trim()
+                    || Number(score) < 0 || Number(score) > 10}
+                        onClick={() => void saveGrade()}>
+                  {existing ? '更新评分' : '提交评分'}
+                </button>
+                <span className="small muted">人工评分不可由 AI 替代；保存后版本+1</span>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function DecisionDialog({ paperId, paperVersion, gradesCount, onClose, onDone }: {
+  paperId: string; paperVersion: number; gradesCount: number
+  onClose: () => void; onDone: () => Promise<void>
+}) {
+  const [verdict, setVerdict] = useState<'passed' | 'failed'>('passed')
+  const [reason, setReason] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+
+  const submit = async () => {
+    setBusy(true); setError('')
+    try {
+      await post(`/admin/exams/${paperId}/decision`, {
+        expected_version: paperVersion, verdict, reason: reason.trim(),
+      })
+      await onDone()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '裁决失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Dialog title="最终裁决" onClose={onClose}>
+      <p className="small muted">
+        人工评分已完成 {gradesCount}/4。总分不会自动发布通过结论，必须由管理员显式裁定；
+        failed 裁决时间起 24 小时后学员可申请补考。裁决写入审计且不可改判。
+      </p>
+      {error && <div className="alert error">{error}</div>}
+      <div className="field">
+        <label>结论</label>
+        <div className="row">
+          <button className={`btn ${verdict === 'passed' ? 'primary' : ''}`}
+                  onClick={() => setVerdict('passed')}>通过 passed</button>
+          <button className={`btn ${verdict === 'failed' ? 'danger' : ''}`}
+                  onClick={() => setVerdict('failed')}>未通过 failed</button>
+        </div>
+      </div>
+      <div className="field">
+        <label htmlFor="dec-reason">裁决原因（学员可见）</label>
+        <textarea id="dec-reason" className="textarea" value={reason}
+                  onChange={e => setReason(e.target.value)} />
+      </div>
+      <div className="dialog-actions">
+        <button className="btn" onClick={onClose}>取消</button>
+        <button className="btn primary" disabled={busy || reason.trim().length < 2}
+                onClick={() => void submit()}>确认裁决</button>
+      </div>
+    </Dialog>
   )
 }
 

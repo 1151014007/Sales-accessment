@@ -65,6 +65,44 @@ async def my_paper(request: Request, paper_id: UUID, actor: Actor = Depends(get_
     return await applications(request).learner_paper(actor, paper_id)
 
 
+class AnswerEntry(BaseModel):
+    question_id: UUID
+    answer: str | None = None
+    text_answer: str | None = None
+
+
+class SaveAnswersBody(BaseModel):
+    expected_version: int
+    answers: list[AnswerEntry] = Field(max_length=64)
+
+
+class SubmitBody(BaseModel):
+    idempotency_key: str = Field(min_length=1, max_length=160)
+    confirm_unanswered: bool = False
+
+
+@router.put("/exams/{paper_id}/answers")
+async def save_answers(request: Request, paper_id: UUID, body: SaveAnswersBody,
+                       actor: Actor = Depends(get_actor)):
+    from app.exams.answers import AnswerService
+
+    service = AnswerService(request.app.state.db, request.app.state.settings,
+                            request.app.state.clock)
+    return await service.save(actor, paper_id, body.expected_version,
+                              [a.model_dump() for a in body.answers])
+
+
+@router.post("/exams/{paper_id}/submit")
+async def submit_paper(request: Request, paper_id: UUID, body: SubmitBody,
+                       actor: Actor = Depends(get_actor)):
+    from app.exams.answers import AnswerService
+
+    service = AnswerService(request.app.state.db, request.app.state.settings,
+                            request.app.state.clock)
+    return await service.submit(actor, paper_id, body.idempotency_key,
+                                body.confirm_unanswered)
+
+
 # --- 管理员 -----------------------------------------------------------------
 
 @router.get("/admin/exam-applications")
@@ -126,3 +164,41 @@ async def patch_paper_question(request: Request, paper_id: UUID, question_id: UU
 @router.post("/admin/exams/{paper_id}/publish")
 async def publish_paper(request: Request, paper_id: UUID, actor: Actor = Depends(get_actor)):
     return await applications(request).publish(actor, paper_id)
+
+
+class GradeEntry(BaseModel):
+    question_id: UUID
+    score: float = Field(ge=0, le=10)
+    feedback: str = Field(min_length=1, max_length=2000)
+    expected_version: int = Field(ge=0)
+
+
+class GradesBody(BaseModel):
+    grades: list[GradeEntry] = Field(min_length=1, max_length=16)
+
+
+class DecisionBody(BaseModel):
+    expected_version: int
+    verdict: str = Field(pattern="^(passed|failed)$")
+    reason: str = Field(min_length=2, max_length=2000)
+
+
+@router.put("/admin/exams/{paper_id}/grades")
+async def put_grades(request: Request, paper_id: UUID, body: GradesBody,
+                     actor: Actor = Depends(get_actor)):
+    from app.exams.grading import GradingService
+
+    service = GradingService(request.app.state.db, request.app.state.settings,
+                             request.app.state.clock)
+    return await service.put_grades(actor, paper_id, [g.model_dump() for g in body.grades])
+
+
+@router.post("/admin/exams/{paper_id}/decision")
+async def make_decision(request: Request, paper_id: UUID, body: DecisionBody,
+                        actor: Actor = Depends(get_actor)):
+    from app.exams.grading import GradingService
+
+    service = GradingService(request.app.state.db, request.app.state.settings,
+                             request.app.state.clock)
+    return await service.decide(actor, paper_id, body.verdict, body.reason,
+                                body.expected_version)

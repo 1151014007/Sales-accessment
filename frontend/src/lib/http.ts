@@ -1,7 +1,8 @@
 export type User = { id: string; username: string; display_name: string; role: 'learner' | 'admin'; registered_at: string }
 
 export class ApiError extends Error {
-  constructor(public status: number, public code: string, message: string) {
+  constructor(public status: number, public code: string, message: string,
+              public extra: Record<string, unknown> = {}) {
     super(message)
   }
 }
@@ -20,7 +21,9 @@ export async function api<T = unknown>(path: string, options: RequestInit = {}):
   const data = await response.json().catch(() => ({}))
   if (!response.ok) {
     if (response.status === 401 && path !== '/auth/login') window.dispatchEvent(new Event('auth:expired'))
-    throw new ApiError(response.status, data.code || 'request_failed', data.message || '请求未完成，请重试')
+    const { code, message, ...extra } = (data || {}) as Record<string, unknown>
+    throw new ApiError(response.status, String(code || 'request_failed'),
+      String(message || '请求未完成，请重试'), extra)
   }
   return data as T
 }

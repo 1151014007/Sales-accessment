@@ -268,10 +268,21 @@ class ApplicationService:
             job = None
             if paper.generation_job_id:
                 job = await session.get(AIJob, paper.generation_job_id)
+            from app.exams.grading import GradingService
+            from app.exams.models import ExamAnswer
+
+            grading = GradingService(self.db, self.cfg, self.clock)
+            extra = await grading.admin_dto(session, paper)
+            answers = [{"question_id": str(row.exam_question_id), "answer": row.answer,
+                        "text_answer": row.text_answer}
+                       for row in await session.scalars(
+                           select(ExamAnswer).where(ExamAnswer.paper_id == paper.id))]
             return {
                 "paper": public_paper_admin(paper),
                 "questions": [admin_question(q) for q in questions],
                 "job": public_job(job) if job else None,
+                "answers": answers,
+                **extra,
             }
 
     async def learner_paper(self, actor: Actor, paper_id: UUID) -> dict:
@@ -282,26 +293,71 @@ class ApplicationService:
             questions = list(await session.scalars(
                 select(ExamQuestion).where(ExamQuestion.paper_id == paper.id)
                 .order_by(ExamQuestion.position)))
-            from app.exams.models import ExamAnswer
+            from app.exams.models import (ExamAnswer, ExamDecision, HumanGrade,
+                                          ObjectiveResult)
+
             answers = {row.exam_question_id: row for row in await session.scalars(
                 select(ExamAnswer).where(ExamAnswer.paper_id == paper.id))}
-            return {
+            grades = {row.exam_question_id: row for row in await session.scalars(
+                select(HumanGrade).where(HumanGrade.paper_id == paper.id))}
+            objective = await session.scalar(
+                select(ObjectiveResult).where(ObjectiveResult.paper_id == paper.id))
+            decision = await session.scalar(
+                select(ExamDecision).where(ExamDecision.paper_id == paper.id))
+            finalized = paper.status == "finalized"
+
+            question_dtos = []
+            for q in questions:
+                dto: dict = {
+                    "id": str(q.id), "position": q.position, "type": q.type,
+                    "stem": q.stem, "category": q.category,
+                    "saved_answer": answers[q.id].answer if q.id in answers else None,
+                    "saved_text": answers[q.id].text_answer if q.id in answers else None,
+                }
+                if q.type == "single_choice":
+                    dto["options"] = q.options
+                    if finalized:
+                        # 最终裁决后才公开正确答案与解析
+                        dto["correct_option"] = q.correct_option
+                        dto["explanation"] = q.explanation
+                        dto["is_correct"] = bool(
+                            q.id in answers and answers[q.id].answer == q.correct_option)
+                elif finalized:
+                    dto["reference_points"] = q.reference_points or []
+                    dto["grading_rubric"] = q.grading_rubric
+                    if q.id in grades:
+                        dto["grade"] = {"score": format(grades[q.id].score, ".1f"),
+                                        "feedback": grades[q.id].feedback}
+                question_dtos.append(dto)
+
+            body = {
                 "paper": {
                     "id": str(paper.id), "status": paper.status,
                     "paper_version": paper.paper_version,
                     "ready_at": paper.ready_at.isoformat() if paper.ready_at else None,
                     "submitted_at": paper.submitted_at.isoformat() if paper.submitted_at else None,
                 },
-                # 作答前不返回答案、解析与主观评分要点；字段整体不存在
-                "questions": [{
-                    "id": str(q.id), "position": q.position, "type": q.type,
-                    "stem": q.stem,
-                    **({"options": q.options} if q.type == "single_choice" else {}),
-                    "category": q.category,
-                    "saved_answer": (answers[q.id].answer if q.id in answers and answers[q.id].answer else None),
-                    "saved_text": (answers[q.id].text_answer if q.id in answers and answers[q.id].text_answer else None),
-                } for q in questions],
+                "questions": question_dtos,
+                "answers": [{"question_id": str(qid),
+                             "answer": row.answer, "text_answer": row.text_answer}
+                            for qid, row in answers.items()],
             }
+            if objective is not None:
+                body["objective"] = {
+                    "correct_count": objective.correct_count,
+                    "total_count": objective.total_count,
+                    "score": format(objective.score, ".2f"),
+                    "max_score": format(objective.max_score, ".2f"),
+                }
+                body["graded_count"] = len(grades)
+                body["subjective_total"] = len([q for q in questions if q.type == "subjective"])
+            if decision is not None:
+                body["decision"] = {
+                    "verdict": decision.verdict, "reason": decision.reason,
+                    "total_score": format(decision.total_score, ".2f"),
+                    "decided_at": decision.decided_at.isoformat(),
+                }
+            return body
 
     async def regenerate(self, actor: Actor, paper_id: UUID, idempotency_key: str) -> dict:
         require_admin(actor)
