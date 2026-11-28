@@ -12,9 +12,11 @@ from app.core.clock import Clock
 from app.core.config import get_settings
 from app.core.db import Database
 from app.core.router import router as settings_router
+from app.exams.router import router as exams_router
 from app.jobs.router import router as jobs_router
 from app.jobs.worker import default_chat
 from app.knowledge.router import router as knowledge_router
+from app.learning.router import router as learning_router
 from app.questions.router import admin_router as banks_admin_router
 from app.questions.router import learner_router as banks_learner_router
 
@@ -97,6 +99,8 @@ def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
     app.include_router(banks_admin_router)
     app.include_router(banks_learner_router)
     app.include_router(jobs_router)
+    app.include_router(learning_router)
+    app.include_router(exams_router)
     return app
 
 
