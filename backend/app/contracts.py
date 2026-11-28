@@ -5,10 +5,14 @@ from uuid import UUID
 
 
 class DomainError(Exception):
-    """业务错误：status 为 HTTP 状态码，code 为稳定错误码，message 面向用户（脱敏）。"""
+    """业务错误：status 为 HTTP 状态码，code 为稳定错误码，message 面向用户（脱敏）。
 
-    def __init__(self, status: int, code: str, message: str):
+    details 可携带结构化补充信息（如资格 reasons），会合并进统一错误体。
+    """
+
+    def __init__(self, status: int, code: str, message: str, details: dict | None = None):
         self.status, self.code, self.message = status, code, message
+        self.details = details or {}
         super().__init__(message)
 
 

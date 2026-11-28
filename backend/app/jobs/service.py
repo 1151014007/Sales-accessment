@@ -18,6 +18,7 @@ JOB_CATEGORIES = {
     "generate_exam_questions": "text",
     "chat_reply": "text",
     "embed_knowledge": "embedding",
+    "web_search": "search",
 }
 ACTIVE_STATES = ("queued", "running")
 REUSABLE_STATES = ("queued", "running", "succeeded", "needs_check")

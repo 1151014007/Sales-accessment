@@ -73,7 +73,8 @@ def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
 
     @app.exception_handler(DomainError)
     async def domain_error(request: Request, error: DomainError):
-        return JSONResponse(error_body(request, error.code, error.message), status_code=error.status)
+        return JSONResponse(error_body(request, error.code, error.message, **error.details),
+                            status_code=error.status)
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request: Request, error: RequestValidationError):
