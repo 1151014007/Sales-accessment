@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     cookie_session_name: str = "training_session"
     cookie_csrf_name: str = "training_csrf"
     cors_origins: str = "http://127.0.0.1:18086,http://localhost:18086"
+    local_root: Path = ROOT / ".local"
 
     # 聊天模型：用户已选定的 Token Plan 路线，不擅自更换。
     aliyun_api_profile: str = "token_plan"

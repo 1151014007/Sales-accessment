@@ -1,5 +1,6 @@
 """跨包共享的契约类型；业务包之间不循环导入。"""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from uuid import UUID
 
 
@@ -27,3 +28,36 @@ def require_admin(actor: Actor) -> Actor:
     if not actor.is_admin:
         raise DomainError(403, "admin_required", "该操作需要管理员权限")
     return actor
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """检索到的内部依据；引用必须能追溯到具体资料与版本。"""
+
+    id: str
+    text: str
+    source_label: str
+    source_locator: str
+    version: int
+    question: str = ""
+    answer: str = ""
+    category: str = ""
+    score: float | None = None
+
+
+@dataclass(frozen=True)
+class WebEvidence:
+    """联网搜索证据；发布日期未知时留空，不猜测。"""
+
+    title: str
+    url: str
+    snippet: str
+    retrieved_at: datetime
+    published_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    mode: str  # vector / keyword
+    evidence: list[Evidence] = field(default_factory=list)
+

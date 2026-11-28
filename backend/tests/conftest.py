@@ -47,7 +47,7 @@ async def db():
 
 
 @pytest.fixture
-def settings(db):
+def settings(db, tmp_path):
     private = dotenv_values(ROOT / ".env")
     return Settings(
         _env_file=None,
@@ -55,6 +55,7 @@ def settings(db):
         SESSION_SECRET="isolated-training-test-secret-0123456789abcdef",
         BOOTSTRAP_ADMIN_USERNAME="admin",
         BOOTSTRAP_ADMIN_PASSWORD="bootstrap-test-admin-pass",
+        LOCAL_ROOT=str(tmp_path / "local"),
         # 云与批量默认关闭；测试永远不触发真实外部调用。
         CLOUD_ENABLED=False,
         CLOUD_BULK_ENABLED=False,

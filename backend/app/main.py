@@ -12,13 +12,25 @@ from app.core.clock import Clock
 from app.core.config import get_settings
 from app.core.db import Database
 from app.core.router import router as settings_router
+from app.knowledge.router import router as knowledge_router
 
 
-def create_app(cfg=None, db=None, clock=None):
+def default_embedder(cfg):
+    """云开启且向量 Key 已配置时使用真实硅基流动适配器；否则 None（关键词降级）。"""
+    if cfg.embedding_configured and cfg.cloud_enabled:
+        from app.providers.embeddings import SiliconFlowEmbedder
+
+        return SiliconFlowEmbedder(cfg)
+    return None
+
+
+def create_app(cfg=None, db=None, clock=None, embedder=...):
     cfg = cfg or get_settings()
     cfg.validate_runtime()
     database = db or Database(cfg.database_url)
     time_source = clock or Clock()
+    if embedder is ...:
+        embedder = default_embedder(cfg)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -28,6 +40,7 @@ def create_app(cfg=None, db=None, clock=None):
 
     app = FastAPI(title="电商导购培训平台", version="0.1.0", lifespan=lifespan)
     app.state.settings, app.state.db, app.state.clock = cfg, database, time_source
+    app.state.embedder = embedder
     app.add_middleware(
         CORSMiddleware, allow_origins=cfg.cors_origins.split(","), allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -73,6 +86,7 @@ def create_app(cfg=None, db=None, clock=None):
 
     app.include_router(auth_router)
     app.include_router(settings_router)
+    app.include_router(knowledge_router)
     return app
 
 
