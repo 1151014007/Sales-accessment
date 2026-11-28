@@ -93,3 +93,15 @@
 `npm test` 12 passed；`npm run build` 成功；隔离库 E2E `pwsh scripts/run-e2e-host.ps1` 9 passed（业务库零改动）；
 浏览器交卷探针 not_reproduced；Docker worker 探针 PROBE OK；`verify_release` 全 OK。
 E2E 已迁移到独立 `sales_training_e2e_test` 库（重建+迁移+种子），不再触碰业务库演示数据。
+
+## 10. 第三轮修复（Codex 复验 A/B，提交 052bba1，基线 34d9642）
+
+| 项 | 修复 | 验证命令与结果 |
+| --- | --- | --- |
+| A（R02 未闭合）保存期间再编辑丢最新输入 | ExamTaking 修订序号状态机：`rev/dirty/confirmed` 三组 ref；保存成功仅清除“已确认的那一版”；在途期间新输入保留并链式补存；交卷循环排空直至最新修订全部确认或明确失败；失败/409 保留本地输入并阻止交卷 | `npm test` **15 passed**（新增：同题连续编辑补存、客观快改选最终值、交卷排空到最新）；`node review/round2/probe_draft_overwrite.cjs` → `save_calls=2, latest_input_lost=false`，**exit 0**；原交卷探针 `not_reproduced` exit 0 |
+| B（R05 未闭合）索引与内容版本错配 | 新增列 `embedding_version`（迁移 0007，回填 done 行）；向量写回/失败标记改为条件 UPDATE（`version=快照版本 AND status=queued`），版本已变计入 `skipped_stale` 不覆盖；`embed_items` 同步写 `embedding_version`；Retriever 仅信任 `embedding_version == version` 的索引，否则关键词降级 | 产品回归 3 项（旧响应不覆盖 v2、旧向量不命中新内容、reindex 后恢复 vector 命中）；Codex round2 套件 `review/round2/test_index_version.py` **2 passed** |
+
+第三轮复跑汇总：`pytest -q` **135 passed**；`ruff` 全绿；`alembic upgrade head`+`check`（0007）无漂移；
+Codex round1 套件 **8 passed**、round2 套件 **2 passed**；`npm test` 15 passed；`npm run build` 成功；
+Docker 三镜像重建后 worker running / api healthy / web running；两浏览器探针均 exit 0；
+隔离库 E2E **9 passed**（截图重新生成）；`verify_release` 全 OK；真实云账本保持 文本1/向量1/搜索0，本轮零新增付费调用。
