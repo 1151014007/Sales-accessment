@@ -1,0 +1,58 @@
+name: Verify Sales Training
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: training
+          POSTGRES_PASSWORD: ci-test-only-password
+          POSTGRES_DB: sales_training_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U training -d sales_training_test"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    defaults:
+      run: { working-directory: backend }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with: { version: '0.12.5', enable-cache: true }
+      - run: uv sync --locked --python 3.12
+      - name: Create ephemeral test profile
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+          import secrets
+          url = 'postgresql+asyncpg://training:ci-test-only-password@127.0.0.1:5432/sales_training_test'
+          Path('../.env').write_text('\n'.join([
+              'DATABASE_URL=' + url, 'TEST_DATABASE_URL=' + url,
+              'SESSION_SECRET=' + secrets.token_urlsafe(48),
+              'BOOTSTRAP_ADMIN_PASSWORD=' + secrets.token_urlsafe(24),
+              'CLOUD_ENABLED=false', 'CLOUD_BULK_ENABLED=false',
+              'CLOUD_DAILY_CALL_LIMIT=0', 'CLOUD_DAILY_TOKEN_LIMIT=0',
+          ]) + '\n')
+          PY
+      - run: uv run ruff check app tests scripts
+      - run: uv run pytest -q
+      - run: uv run alembic upgrade head
+      - run: uv run alembic check
+      - run: uv run python -m scripts.verify_release --offline
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run: { working-directory: frontend }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version-file: '.node-version', cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run build

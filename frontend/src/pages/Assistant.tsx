@@ -47,9 +47,16 @@ export default function AssistantPage() {
 
   useEffect(() => {
     get<Capabilities>('/settings/capabilities').then(setCaps).catch(() => setCaps(null))
-    loadSessions().then(items => {
+    loadSessions().then(async items => {
       if (items.length > 0) {
         setActiveId(items[0].id)
+      } else {
+        // 首次使用自动创建一个私有会话
+        try {
+          const session = await post<Session>('/chat/sessions', {})
+          await loadSessions()
+          setActiveId(session.id)
+        } catch { /* 创建失败时保持空态 */ }
       }
     }).catch(e => setError(e instanceof ApiError ? e.message : '加载失败'))
   }, [loadSessions])

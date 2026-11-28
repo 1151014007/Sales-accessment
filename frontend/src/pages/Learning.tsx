@@ -164,10 +164,16 @@ function PracticePanel({ progress, onChanged, setError }: {
   progress: ProgressData | null; onChanged: () => Promise<void>; setError: (s: string) => void
 }) {
   const questions = progress?.questions ?? []
+  // 反馈展示期间锁定当前题；点击“下一题”后再跳到首个未答题（刷新断点可恢复）
+  const [lockedId, setLockedId] = useState<string | null>(null)
   const currentIndex = useMemo(() => {
+    if (lockedId) {
+      const locked = questions.findIndex(q => q.question_id === lockedId)
+      if (locked >= 0) return locked
+    }
     const idx = questions.findIndex(q => !q.answered)
     return idx === -1 ? questions.length : idx
-  }, [questions])
+  }, [questions, lockedId])
   const [feedback, setFeedback] = useState<Feedback | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -188,6 +194,7 @@ function PracticePanel({ progress, onChanged, setError }: {
         selected_option: option,
         idempotency_key: crypto.randomUUID(),
       })
+      setLockedId(current.question_id)
       setFeedback(result)
       await onChanged()
     } catch (e) {
@@ -246,7 +253,7 @@ function PracticePanel({ progress, onChanged, setError }: {
           <div className="small" style={{ whiteSpace: 'pre-wrap' }}>解析：{feedback.explanation}</div>
           <div className="row" style={{ marginTop: 10 }}>
             <div className="spacer" />
-            <button className="btn primary" onClick={() => setFeedback(null)}>
+            <button className="btn primary" onClick={() => { setLockedId(null); setFeedback(null) }}>
               下一题 <ArrowRight size={14} />
             </button>
           </div>
