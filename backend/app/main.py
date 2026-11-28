@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.auth.router import router as auth_router
+from app.chat.router import router as chat_router
 from app.contracts import DomainError
 from app.core.clock import Clock
 from app.core.config import get_settings
@@ -14,7 +15,7 @@ from app.core.db import Database
 from app.core.router import router as settings_router
 from app.exams.router import router as exams_router
 from app.jobs.router import router as jobs_router
-from app.jobs.worker import default_chat
+from app.jobs.worker import default_chat, default_search
 from app.knowledge.router import router as knowledge_router
 from app.learning.router import router as learning_router
 from app.questions.router import admin_router as banks_admin_router
@@ -30,7 +31,7 @@ def default_embedder(cfg):
     return None
 
 
-def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
+def create_app(cfg=None, db=None, clock=None, embedder=..., chat=..., search=...):
     cfg = cfg or get_settings()
     cfg.validate_runtime()
     database = db or Database(cfg.database_url)
@@ -39,6 +40,8 @@ def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
         embedder = default_embedder(cfg)
     if chat is ...:
         chat = default_chat(cfg)
+    if search is ...:
+        search = default_search(cfg)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -50,6 +53,7 @@ def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
     app.state.settings, app.state.db, app.state.clock = cfg, database, time_source
     app.state.embedder = embedder
     app.state.chat = chat
+    app.state.search = search
     app.add_middleware(
         CORSMiddleware, allow_origins=cfg.cors_origins.split(","), allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH"],
@@ -102,6 +106,7 @@ def create_app(cfg=None, db=None, clock=None, embedder=..., chat=...):
     app.include_router(jobs_router)
     app.include_router(learning_router)
     app.include_router(exams_router)
+    app.include_router(chat_router)
     return app
 
 

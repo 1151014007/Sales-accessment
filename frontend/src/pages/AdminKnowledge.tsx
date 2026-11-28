@@ -32,7 +32,7 @@ const EMBED_LABEL: Record<string, { text: string; tone: string }> = {
 }
 
 export default function AdminKnowledgePage() {
-  const [tab, setTab] = useState<'materials' | 'banks'>('materials')
+  const [tab, setTab] = useState<'materials' | 'banks' | 'gaps'>('materials')
   const [caps, setCaps] = useState<Capabilities | null>(null)
   const [batches, setBatches] = useState<Batch[]>([])
   const [preview, setPreview] = useState<Batch | null>(null)
@@ -136,12 +136,14 @@ export default function AdminKnowledgePage() {
         )}
       </div>
 
-      <div className="login-tabs" style={{ maxWidth: 220, marginBottom: 14 }}>
+      <div className="login-tabs" style={{ maxWidth: 320, marginBottom: 14 }}>
         <button className={tab === 'materials' ? 'on' : ''} onClick={() => setTab('materials')}>资料</button>
         <button className={tab === 'banks' ? 'on' : ''} onClick={() => setTab('banks')}>题库</button>
+        <button className={tab === 'gaps' ? 'on' : ''} onClick={() => setTab('gaps')}>待补案例</button>
       </div>
 
       {tab === 'banks' && <AdminBanks />}
+      {tab === 'gaps' && <GapList />}
 
       {tab === 'materials' && (<>
       {error && <div className="alert error" role="alert">{error}</div>}
@@ -349,6 +351,48 @@ async function api_upload(form: FormData): Promise<Batch> {
   const data = await response.json().catch(() => ({}))
   if (!response.ok) throw new ApiError(response.status, data.code || 'upload_failed', data.message || '上传失败')
   return data as Batch
+}
+
+type GapMessage = {
+  id: string; username: string; content: string; answer_mode: string | null
+  session_id: string; created_at: string
+}
+
+function GapList() {
+  const [items, setItems] = useState<GapMessage[]>([])
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    get<{ items: GapMessage[] }>('/admin/chat/gaps')
+      .then(d => setItems(d.items))
+      .catch(e => setError(e instanceof ApiError ? e.message : '加载失败'))
+  }, [])
+
+  return (
+    <section className="card">
+      <div className="row" style={{ padding: '10px 12px', borderBottom: '1px solid var(--border)' }}>
+        <strong style={{ fontSize: 13 }}>学员标记的待补充案例</strong>
+        <span className="small muted">聊天回复不会自动进入资料库；需人工整理后导入。</span>
+      </div>
+      {error && <div className="alert error">{error}</div>}
+      {items.length === 0
+        ? <Empty text="暂无待补案例标记" />
+        : items.map(item => (
+          <div className="list-row" key={item.id} style={{ alignItems: 'flex-start' }}>
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="row small muted">
+                <Badge>{item.username}</Badge>
+                {item.answer_mode && <Badge tone="amber">{item.answer_mode}</Badge>}
+                <span>{new Date(item.created_at).toLocaleString('zh-CN')}</span>
+              </div>
+              <div className="small" style={{ whiteSpace: 'pre-wrap', marginTop: 4 }}>
+                {item.content.slice(0, 400)}
+              </div>
+            </div>
+          </div>
+        ))}
+    </section>
+  )
 }
 
 function csrfToken(): string {

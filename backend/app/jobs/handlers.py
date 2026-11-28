@@ -235,3 +235,13 @@ HANDLERS = {
     "generate_exam_questions": handle_generate_exam_questions,
     "embed_knowledge": handle_embed_knowledge,
 }
+
+
+def register_chat_handler():
+    """chat_reply 处理器在 chat 包中实现；worker 启动时注册，避免循环导入。"""
+    from app.chat.handler import handle_chat_reply
+
+    HANDLERS["chat_reply"] = handle_chat_reply
+
+
+register_chat_handler()

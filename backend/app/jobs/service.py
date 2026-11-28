@@ -220,15 +220,18 @@ class JobService:
             raise DomainError(409, "lease_lost", "任务处理权已失效")
         return row
 
-    async def prepare_dispatch(self, lease: Lease, input_hash: str) -> tuple[UUID, str]:
+    async def prepare_dispatch(self, lease: Lease, input_hash: str,
+                               category: str | None = None) -> tuple[UUID, str]:
         """派发前先持久化 request_key 与账本占用。"""
         async with self.db.session() as session:
             job = await self.check_lease(session, lease)
             if job.provider_config_hash != self.provider_config_hash():
                 # 不按旧授权派发新请求；由 worker 将任务落为 config_changed 失败
                 raise DomainError(409, "config_changed", "模型配置已改变，需要显式发起新任务")
-            request_key = digest({"job": str(job.id), "input": input_hash})
-            call = AICall(job_id=job.id, category=JOB_CATEGORIES[job.kind],
+            request_key = digest({"job": str(job.id), "input": input_hash,
+                                  "category": category or ""})
+            call = AICall(job_id=job.id,
+                          category=category or JOB_CATEGORIES[job.kind],
                           request_key=request_key, state="dispatched",
                           held_tokens=UNKNOWN_TOKEN_RESERVE)
             session.add(call)
@@ -259,6 +262,24 @@ class JobService:
             job.error_code = error_code
             job.error_message = message[:500]
             job.worker_id, job.lease_until = None, None
+
+    async def resolve_call(self, lease: Lease, call_id: UUID, state: str,
+                           usage: dict | None = None):
+        """仅结算单次调用（embedding/search 等子调用），不改变任务状态。"""
+        async with self.db.session() as session:
+            await self.check_lease(session, lease)
+            call = await session.get(AICall, call_id)
+            if call is not None and call.state == "dispatched":
+                call.state = state
+                if usage:
+                    call.provider_usage = usage
+                call.resolved_at = self.clock.now()
+
+    async def save_progress(self, lease: Lease, patch: dict):
+        """保存中间检查点（如已检索证据），供失败后本地重处理复用。"""
+        async with self.db.session() as session:
+            job = await self.check_lease(session, lease)
+            job.result = {**(job.result or {}), **patch}
 
     async def finish(self, lease: Lease, state: str, result: dict | None = None,
                      error_code: str | None = None, error_message: str = ""):

@@ -26,15 +26,18 @@ class Retriever:
         self.db, self.cfg = db, cfg
         self.embedder = embedder
 
-    async def search(self, query: str, limit: int = 5) -> list[Evidence]:
-        return (await self.search_with_mode(query, limit)).evidence
+    async def search(self, query: str, limit: int = 5,
+                     qvec: list[float] | None = None) -> list[Evidence]:
+        return (await self.search_with_mode(query, limit, qvec=qvec)).evidence
 
-    async def search_with_mode(self, query: str, limit: int = 5) -> SearchOutcome:
+    async def search_with_mode(self, query: str, limit: int = 5,
+                               qvec: list[float] | None = None) -> SearchOutcome:
         query = (query or "").strip()
         if not query:
             return SearchOutcome(mode="keyword", evidence=[])
         limit = max(1, min(limit, 20))
-        qvec = await self._query_vector(query)
+        if qvec is None:
+            qvec = await self._query_vector(query)
         if qvec is not None:
             async with self.db.session() as session:
                 distance = KnowledgeItem.embedding.cosine_distance(qvec)

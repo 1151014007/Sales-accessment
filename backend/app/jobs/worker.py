@@ -20,21 +20,44 @@ def default_chat(cfg):
     return None
 
 
+def default_embedder(cfg):
+    if cfg.embedding_configured and cfg.cloud_enabled:
+        from app.providers.embeddings import SiliconFlowEmbedder
+
+        return SiliconFlowEmbedder(cfg)
+    return None
+
+
+def default_search(cfg):
+    if cfg.web_search_enabled and cfg.web_search_configured and cfg.cloud_enabled:
+        from app.providers.web_search import TavilySearch
+
+        return TavilySearch(cfg)
+    return None
+
+
 class WorkerContext:
-    def __init__(self, db, cfg, clock, chat=None, embedder=None):
+    def __init__(self, db, cfg, clock, chat=None, embedder=None, search=None):
         self.db, self.cfg, self.clock = db, cfg, clock
         self.chat = chat if chat is not None else default_chat(cfg)
-        self.embedder = embedder
+        self.embedder = embedder if embedder is not None else default_embedder(cfg)
+        self.search = search if search is not None else default_search(cfg)
         self.service = JobService(db, cfg, clock)
 
     @staticmethod
     def chat_document(response):
         return AliyunChat.document(response)
 
+    def retriever(self):
+        from app.knowledge.retriever import Retriever
+
+        # 查询向量在 handler 中经账本派发，检索器不再自行调用 embedder
+        return Retriever(self.db, self.cfg, embedder=None)
+
 
 class Worker:
-    def __init__(self, db, cfg, clock, chat=None, embedder=None):
-        self.ctx = WorkerContext(db, cfg, clock, chat=chat, embedder=embedder)
+    def __init__(self, db, cfg, clock, chat=None, embedder=None, search=None):
+        self.ctx = WorkerContext(db, cfg, clock, chat=chat, embedder=embedder, search=search)
         self.worker_id = f"worker-{uuid4().hex[:8]}"
 
     async def run_once(self) -> UUID | None:
