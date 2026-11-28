@@ -5,7 +5,7 @@ import hashlib
 import json
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 
 from app.contracts import Actor, DomainError, require_admin
 from app.core.clock import Clock
@@ -95,44 +95,51 @@ class JobService:
             tokens += int(usage.get("total_tokens") or call.held_tokens or UNKNOWN_TOKEN_RESERVE)
         return len(rows), tokens
 
-    async def enqueue(self, owner_id: UUID, kind: str, input_snapshot: dict,
+    async def enqueue(self, session, owner_id: UUID, kind: str, input_snapshot: dict,
                       idempotency_key: str) -> AIJob:
+        """在调用方事务内入队：业务对象与任务同一提交，worker 只能看到已提交业务。"""
         if kind not in JOB_CATEGORIES:
             raise DomainError(422, "invalid_kind", "未知任务类型")
         if not idempotency_key or len(idempotency_key) > 160:
             raise DomainError(422, "idempotency_required", "需要有效的幂等键")
         input_hash = digest({"kind": kind, "input": input_snapshot})
         config_hash = self.provider_config_hash()
+        existing = await session.scalar(
+            select(AIJob).where(AIJob.owner_id == owner_id, AIJob.kind == kind,
+                                AIJob.idempotency_key == idempotency_key))
+        if existing is not None:
+            if existing.input_hash != input_hash:
+                raise DomainError(409, "idempotency_conflict", "相同幂等键对应的任务输入不同")
+            return existing
+        # 相同输入命中未完结或已成功的任务：直接复用检查点，不新派发
+        duplicate = await session.scalar(
+            select(AIJob).where(AIJob.kind == kind, AIJob.input_hash == input_hash,
+                                AIJob.state.in_(REUSABLE_STATES))
+            .order_by(AIJob.created_at.desc()).limit(1))
+        if duplicate is not None:
+            return duplicate
+        if not self.cfg.cloud_enabled:
+            raise DomainError(409, "cloud_disabled", "云模型调用尚未启用")
+        calls_today, tokens_today = await self.usage_today(session)
+        if calls_today + 1 > self.cfg.cloud_daily_call_limit:
+            raise DomainError(409, "budget_exceeded", "今日调用次数已达内部限额")
+        if tokens_today + UNKNOWN_TOKEN_RESERVE > self.cfg.cloud_daily_token_limit:
+            raise DomainError(409, "budget_exceeded", "今日 token 预算已达内部限额")
+        job = AIJob(
+            owner_id=owner_id, kind=kind, idempotency_key=idempotency_key,
+            input_hash=input_hash, input_snapshot=input_snapshot,
+            provider_config_hash=config_hash, state="queued",
+        )
+        session.add(job)
+        await session.flush()
+        return job
+
+    async def enqueue_detached(self, owner_id: UUID, kind: str, input_snapshot: dict,
+                               idempotency_key: str) -> AIJob:
+        """脚本/探针用：独立事务入队（无伴随业务对象）。"""
         async with self.db.session() as session:
-            existing = await session.scalar(
-                select(AIJob).where(AIJob.owner_id == owner_id, AIJob.kind == kind,
-                                    AIJob.idempotency_key == idempotency_key))
-            if existing is not None:
-                if existing.input_hash != input_hash:
-                    raise DomainError(409, "idempotency_conflict", "相同幂等键对应的任务输入不同")
-                return existing
-            # 相同输入命中未完结或已成功的任务：直接复用检查点，不新派发
-            duplicate = await session.scalar(
-                select(AIJob).where(AIJob.kind == kind, AIJob.input_hash == input_hash,
-                                    AIJob.state.in_(REUSABLE_STATES))
-                .order_by(AIJob.created_at.desc()).limit(1))
-            if duplicate is not None:
-                return duplicate
-            if not self.cfg.cloud_enabled:
-                raise DomainError(409, "cloud_disabled", "云模型调用尚未启用")
-            calls_today, tokens_today = await self.usage_today(session)
-            if calls_today + 1 > self.cfg.cloud_daily_call_limit:
-                raise DomainError(409, "budget_exceeded", "今日调用次数已达内部限额")
-            if tokens_today + UNKNOWN_TOKEN_RESERVE > self.cfg.cloud_daily_token_limit:
-                raise DomainError(409, "budget_exceeded", "今日 token 预算已达内部限额")
-            job = AIJob(
-                owner_id=owner_id, kind=kind, idempotency_key=idempotency_key,
-                input_hash=input_hash, input_snapshot=input_snapshot,
-                provider_config_hash=config_hash, state="queued",
-            )
-            session.add(job)
-            await session.flush()
-            return job
+            return await self.enqueue(session, owner_id, kind, input_snapshot,
+                                      idempotency_key)
 
     # --- 查询 ---------------------------------------------------------------
 
@@ -222,9 +229,24 @@ class JobService:
 
     async def prepare_dispatch(self, lease: Lease, input_hash: str,
                                category: str | None = None) -> tuple[UUID, str]:
-        """派发前先持久化 request_key 与账本占用。"""
+        """派发前在同一事务内原子核查并占用预算：云开关、当日次数与 token。
+
+        覆盖所有子调用（text/embedding/search/第二次 LLM）与已排队任务：
+        账本以 AICall 行计数，排队的任务派发时同样受此闸门约束。
+        """
         async with self.db.session() as session:
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:scope))"),
+                {"scope": self.db.schema + ":cloud-budget"},
+            )
             job = await self.check_lease(session, lease)
+            if not self.cfg.cloud_enabled:
+                raise DomainError(409, "cloud_disabled", "派发时云调用已关闭，未发送请求")
+            calls_today, tokens_today = await self.usage_today(session)
+            if calls_today + 1 > self.cfg.cloud_daily_call_limit:
+                raise DomainError(409, "budget_exceeded", "派发时今日调用次数已达内部限额")
+            if tokens_today + UNKNOWN_TOKEN_RESERVE > self.cfg.cloud_daily_token_limit:
+                raise DomainError(409, "budget_exceeded", "派发时今日 token 预算已达内部限额")
             if job.provider_config_hash != self.provider_config_hash():
                 # 不按旧授权派发新请求；由 worker 将任务落为 config_changed 失败
                 raise DomainError(409, "config_changed", "模型配置已改变，需要显式发起新任务")

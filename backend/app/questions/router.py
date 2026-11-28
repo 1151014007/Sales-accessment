@@ -103,6 +103,7 @@ async def generate_questions(request: Request, bank_id: UUID, body: GenerateBody
         raise DomainError(422, "batch_too_large",
                           f"单次生成最多 {cfg.generate_batch_max_questions} 题")
     db = request.app.state.db
+    jobs = JobService(db, cfg, request.app.state.clock)
     async with db.session() as session:
         from app.questions.models import BankVersion
 
@@ -116,19 +117,19 @@ async def generate_questions(request: Request, bank_id: UUID, body: GenerateBody
                                         KnowledgeItem.status == "active")))
         if not items:
             raise DomainError(422, "no_evidence", "所选资料不存在或已停用")
-    evidence = [{
-        "item_id": str(item.id),
-        "source_locator": item.source_locator,
-        "question": item.question,
-        "answer": item.answer,
-        "version": item.version,
-    } for item in items]
-    jobs = JobService(db, cfg, request.app.state.clock)
-    job = await jobs.enqueue(
-        actor.user_id, "generate_questions",
-        {"bank_id": str(bank_id), "count": body.count, "evidence": evidence},
-        body.idempotency_key,
-    )
+        evidence = [{
+            "item_id": str(item.id),
+            "source_locator": item.source_locator,
+            "question": item.question,
+            "answer": item.answer,
+            "version": item.version,
+        } for item in items]
+        # 与资料校验同一事务入队，避免孤儿任务
+        job = await jobs.enqueue(
+            session, actor.user_id, "generate_questions",
+            {"bank_id": str(bank_id), "count": body.count, "evidence": evidence},
+            body.idempotency_key,
+        )
     return public_job(job)
 
 

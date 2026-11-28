@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.auth.service import get_actor
 from app.contracts import Actor
@@ -30,6 +30,18 @@ async def import_list(request: Request, actor: Actor = Depends(get_actor)):
 @router.post("/imports/{batch_id}/commit")
 async def import_commit(request: Request, batch_id: UUID, actor: Actor = Depends(get_actor)):
     return await service(request).commit(actor, batch_id)
+
+
+class ReindexBody(BaseModel):
+    item_ids: list[UUID] = Field(default_factory=list)
+    include_keyword: bool = False
+
+
+@router.post("/knowledge/reindex")
+async def knowledge_reindex(request: Request, body: ReindexBody,
+                            actor: Actor = Depends(get_actor)):
+    """管理员重建向量索引：按资料 ID+版本派发，排队/失败/已索引状态可见。"""
+    return await service(request).reindex(actor, body.item_ids or None, body.include_keyword)
 
 
 @router.get("/knowledge")

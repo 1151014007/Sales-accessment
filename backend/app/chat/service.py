@@ -1,4 +1,4 @@
-"""私有销售会话：会话/消息归属校验、client_message_id 幂等、任务入队。"""
+﻿"""私有销售会话：会话/消息归属校验、client_message_id 幂等、任务入队。"""
 from uuid import UUID
 
 from sqlalchemy import func, select
@@ -127,8 +127,9 @@ class ChatService:
             await session.flush()
 
             jobs = JobService(self.db, self.cfg, self.clock)
+            # 与消息同一事务入队：worker 不会在提交前消费，外层回滚不留孤儿任务
             job = await jobs.enqueue(
-                actor.user_id, "chat_reply",
+                session, actor.user_id, "chat_reply",
                 {"session_id": str(session_id), "query": content, "history": history,
                  "user_message_id": str(user_message.id),
                  "assistant_message_id": str(assistant.id)},

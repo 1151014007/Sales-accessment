@@ -1,4 +1,8 @@
-"""共享测试装置：独立 _test 库、随机 schema、禁止外部付费 HTTP。"""
+"""共享测试装置：独立 _test 库、随机 schema、禁止外部付费 HTTP。
+
+测试库地址优先取环境变量 TEST_DATABASE_URL（便于全新库初始化复测），否则读 .env。
+"""
+import os
 from uuid import uuid4
 
 import httpx
@@ -6,6 +10,7 @@ import pytest
 import pytest_asyncio
 from asgi_lifespan import LifespanManager
 from dotenv import dotenv_values
+from sqlalchemy import text
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.config import ROOT, Settings, get_settings
@@ -31,13 +36,20 @@ def no_paid_network(monkeypatch):
     get_settings.cache_clear()
 
 
+def test_database_url() -> str:
+    return os.environ.get("TEST_DATABASE_URL") or dotenv_values(ROOT / ".env").get(
+        "TEST_DATABASE_URL", "")
+
+
 @pytest_asyncio.fixture
 async def db():
-    url = dotenv_values(ROOT / ".env").get("TEST_DATABASE_URL", "")
+    url = test_database_url()
     assert_test_database(url)
     schema = "test_" + uuid4().hex
     database = Database(url, schema)
     async with database.engine.begin() as conn:
+        # 全新测试库可能尚未启用扩展：建表（含 VECTOR 列）前安全启用
+        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.execute(CreateSchema(schema))
         await conn.run_sync(Base.metadata.create_all)
     yield database
@@ -48,10 +60,10 @@ async def db():
 
 @pytest.fixture
 def settings(db, tmp_path):
-    private = dotenv_values(ROOT / ".env")
+    test_url = test_database_url()
     return Settings(
         _env_file=None,
-        DATABASE_URL=private["TEST_DATABASE_URL"],
+        DATABASE_URL=test_url,
         SESSION_SECRET="isolated-training-test-secret-0123456789abcdef",
         BOOTSTRAP_ADMIN_USERNAME="admin",
         BOOTSTRAP_ADMIN_PASSWORD="bootstrap-test-admin-pass",

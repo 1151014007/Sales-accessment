@@ -1,4 +1,4 @@
-"""考核申请与试卷准备：资格事务校验、16原题快照、4变式题生成任务。"""
+﻿"""考核申请与试卷准备：资格事务校验、16原题快照、4变式题生成任务。"""
 import random
 from uuid import UUID
 
@@ -204,8 +204,9 @@ class ApplicationService:
             # 证据来自所选题目的真实来源引用；不足时用启用资料补齐
             evidence = await self._collect_evidence(session, selected)
             jobs = JobService(self.db, self.cfg, self.clock)
+            # 与试卷/申请同一事务入队，避免 worker 抢先消费未提交业务
             job = await jobs.enqueue(
-                actor.user_id, "generate_exam_questions",
+                session, actor.user_id, "generate_exam_questions",
                 {"paper_id": str(paper.id), "application_id": str(application.id),
                  "count": self.cfg.exam_generated_count, "evidence": evidence,
                  "bank_stems": [q.stem for q in selected]},
@@ -384,7 +385,7 @@ class ApplicationService:
             evidence = await self._evidence_from_snapshots(session, bank_questions)
             jobs = JobService(self.db, self.cfg, self.clock)
             job = await jobs.enqueue(
-                actor.user_id, "generate_exam_questions",
+                session, actor.user_id, "generate_exam_questions",
                 {"paper_id": str(paper.id), "application_id": str(paper.application_id),
                  "count": self.cfg.exam_generated_count, "evidence": evidence,
                  "bank_stems": [q.stem for q in bank_questions]},

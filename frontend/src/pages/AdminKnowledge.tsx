@@ -27,6 +27,7 @@ type Capabilities = {
 const EMBED_LABEL: Record<string, { text: string; tone: string }> = {
   done: { text: '已向量索引', tone: 'green' },
   pending: { text: '待索引', tone: 'amber' },
+  queued: { text: '索引排队中', tone: 'amber' },
   failed: { text: '索引失败(保留旧向量)', tone: 'red' },
   keyword: { text: '关键词降级', tone: 'blue' },
 }
@@ -42,6 +43,7 @@ export default function AdminKnowledgePage() {
   const [keyword, setKeyword] = useState('')
   const [statusFilter, setStatusFilter] = useState('')
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [editItem, setEditItem] = useState<Item | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
@@ -114,6 +116,23 @@ export default function AdminKnowledgePage() {
     }
   }
 
+  const reindex = async () => {
+    setError('')
+    setNotice('')
+    try {
+      const result = await post<{ queued: number; job: { id: string } | null }>(
+        '/admin/knowledge/reindex', { include_keyword: true })
+      if (result.queued === 0) {
+        setNotice('没有需要重建索引的资料。')
+      } else {
+        setNotice(`已入队重建 ${result.queued} 条资料的向量索引（任务 ${result.job?.id.slice(0, 8)}…），由 worker 消费。`)
+      }
+      await loadItems()
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '重建索引失败')
+    }
+  }
+
   const embeddingNotice = caps && !caps.cloud_enabled
     ? '云调用未开启：导入资料使用关键词检索降级，开启并配置向量 Key 后由 AI 任务建立 1024 维索引。'
     : caps && !caps.embedding.configured
@@ -128,11 +147,16 @@ export default function AdminKnowledgePage() {
           <p>导入数据中台导出的已审核案例（CSV/JSON），确认入库后用于 RAG 检索与出题。</p>
         </div>
         {tab === 'materials' && (
-          <label className="btn primary" style={{ cursor: busy ? 'wait' : 'pointer' }}>
-            <FileUp size={14} /> 上传导入文件
-            <input ref={fileRef} type="file" accept=".csv,.json" hidden disabled={busy}
-                   onChange={e => { const f = e.target.files?.[0]; if (f) void upload(f) }} />
-          </label>
+          <div className="row">
+            <button className="btn" onClick={() => void reindex()} title="对待索引/失败/降级资料重建向量索引">
+              <RefreshCw size={14} /> 重建向量索引
+            </button>
+            <label className="btn primary" style={{ cursor: busy ? 'wait' : 'pointer' }}>
+              <FileUp size={14} /> 上传导入文件
+              <input ref={fileRef} type="file" accept=".csv,.json" hidden disabled={busy}
+                     onChange={e => { const f = e.target.files?.[0]; if (f) void upload(f) }} />
+            </label>
+          </div>
         )}
       </div>
 
@@ -147,6 +171,7 @@ export default function AdminKnowledgePage() {
 
       {tab === 'materials' && (<>
       {error && <div className="alert error" role="alert">{error}</div>}
+      {notice && <div className="alert info">{notice}</div>}
       {embeddingNotice && <div className="alert info">{embeddingNotice}</div>}
 
       <section className="card" style={{ marginBottom: 16 }}>

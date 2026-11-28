@@ -118,7 +118,14 @@ class Worker:
                 await asyncio.sleep(poll_seconds)
 
 
-async def main():
+async def main(argv: list[str] | None = None):
+    """真实 worker 入口：`python -m app.jobs.worker [--drain]`。
+
+    --drain：处理完当前队列后退出（用于容器化离线集成检查/排障）。
+    """
+    import sys
+
+    args = argv if argv is not None else sys.argv[1:]
     from app.core.clock import Clock
     from app.core.config import get_settings
     from app.core.db import Database
@@ -129,7 +136,17 @@ async def main():
     db = Database(cfg.database_url)
     worker = Worker(db, cfg, Clock())
     try:
-        await worker.run_forever()
+        if "--drain" in args:
+            processed = 0
+            while True:
+                job_id = await worker.run_once()
+                if job_id is None:
+                    break
+                processed += 1
+                log.info("drained job %s", job_id)
+            log.info("drain finished: %s jobs", processed)
+        else:
+            await worker.run_forever()
     finally:
         await db.close()
 

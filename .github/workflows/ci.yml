@@ -40,9 +40,11 @@ jobs:
               'CLOUD_DAILY_CALL_LIMIT=0', 'CLOUD_DAILY_TOKEN_LIMIT=0',
           ]) + '\n')
           PY
+      - name: Enable vector extension on the fresh test database
+        run: psql "postgresql://training:ci-test-only-password@127.0.0.1:5432/sales_training_test" -c 'CREATE EXTENSION IF NOT EXISTS vector'
       - run: uv run ruff check app tests scripts
-      - run: uv run pytest -q
       - run: uv run alembic upgrade head
+      - run: uv run pytest -q
       - run: uv run alembic check
       - run: uv run python -m scripts.verify_release --offline
   frontend:

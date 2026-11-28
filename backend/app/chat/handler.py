@@ -3,6 +3,7 @@
 每消息轮限额：内部直接/相关回复 1 次 LLM；no_case 分支最多 2 次 LLM、
 1 次 query embedding、1 次联网搜索。所有外部调用先记账后派发，未知不自动重发。
 """
+import asyncio
 from uuid import UUID
 
 from app.chat.prompts import (CHAT_SYSTEM, NO_CASE_PHRASE, WEB_ADVICE_SYSTEM,
@@ -77,11 +78,21 @@ async def handle_chat_reply(ctx, lease, job: AIJob):
                 validate_embedding(vec, cfg.text_embedding_dimension)
                 qvec = vec
                 await service.resolve_call(lease, call_id, "succeeded")
-            except Exception:
-                # 向量失败明确降级关键词，不清空已有索引、不阻断问答
+            except ValueError:
+                # 维度/数值校验失败是确定性错误：记 failed，降级关键词
                 await service.resolve_call(lease, call_id, "failed")
                 qvec = None
-        outcome = await ctx.retriever().search_with_mode(query, limit=cfg.rag_top_k, qvec=qvec)
+            except asyncio.CancelledError:
+                # 派发后中断：结果未知，保留 unknown 供核对；回复降级继续
+                await service.resolve_call(lease, call_id, "unknown")
+                qvec = None
+            except Exception:
+                # 超时/断连：结果未知，保留 unknown 供核对，不自动重发
+                await service.resolve_call(lease, call_id, "unknown")
+                qvec = None
+        outcome = await ctx.retriever().search_with_mode(
+            query, limit=cfg.rag_top_k, qvec=qvec,
+            model=getattr(ctx.embedder, "model", None) if ctx.embedder else None)
         evidence = outcome.evidence
         retrieval_mode = outcome.mode
         await service.save_progress(lease, {"evidence": _evidence_dicts(evidence),
@@ -156,41 +167,49 @@ async def handle_chat_reply(ctx, lease, job: AIJob):
             answer = f"{NO_CASE_PHRASE}。{suffix}" if not answer.startswith(NO_CASE_PHRASE) \
                 else f"{answer} {suffix}"
         else:
-            sanitized = (search_query or query)[:60]
-            call_id, _ = await service.prepare_dispatch(
-                lease, digest({"step": "search", "query": sanitized}), category="search")
-            results = None
-            try:
-                results = await ctx.search.search(sanitized, max_results=3)
-                await service.resolve_call(lease, call_id, "succeeded")
-            except WebSearchError as error:
-                await service.resolve_call(lease, call_id,
-                                           "unknown" if error.uncertain else "failed")
-                web_status = "failed"
-            except Exception:
-                await service.resolve_call(lease, call_id, "failed")
-                web_status = "failed"
-            if results is not None:
-                if not results:
-                    web_status = "no_results"
-                else:
-                    web_status = "ok"
-                    web_citations = [{
-                        "title": r.title, "url": r.url, "snippet": r.snippet,
-                        "retrieved_at": r.retrieved_at.isoformat(),
-                        "published_at": r.published_at.isoformat() if r.published_at else None,
-                    } for r in results]
-                    advice = await _web_advice(ctx, lease, service, job, query, answer,
-                                               web_citations)
-                    if advice is not None:
-                        answer = advice
-                        llm_calls = 2
-            if web_status == "failed":
-                answer = (f"{NO_CASE_PHRASE}。联网搜索失败，未能获取外部参考；"
-                          "建议稍后重试或向负责人核实。")
-            elif web_status == "no_results":
-                answer = (f"{NO_CASE_PHRASE}。联网搜索没有返回可用结果；"
-                          "建议向负责人核实公司口径。")
+            # 确定性脱敏：模型提示词只辅助，出站校验以此为准；无安全查询绝不外发原文
+            from app.chat.sanitize import build_search_query
+
+            sanitized, safe = build_search_query(query, search_query)
+            if not safe:
+                web_status = "blocked"
+                answer = (f"{NO_CASE_PHRASE}。问题中包含电话/订单号等敏感信息，"
+                          "未执行联网搜索；请脱敏后重试或向负责人核实公司口径。")
+            else:
+                call_id, _ = await service.prepare_dispatch(
+                    lease, digest({"step": "search", "query": sanitized}), category="search")
+                results = None
+                try:
+                    results = await ctx.search.search(sanitized, max_results=3)
+                    await service.resolve_call(lease, call_id, "succeeded")
+                except WebSearchError as error:
+                    await service.resolve_call(lease, call_id,
+                                               "unknown" if error.uncertain else "failed")
+                    web_status = "failed"
+                except Exception:
+                    await service.resolve_call(lease, call_id, "unknown")
+                    web_status = "failed"
+                if results is not None:
+                    if not results:
+                        web_status = "no_results"
+                    else:
+                        web_status = "ok"
+                        web_citations = [{
+                            "title": r.title, "url": r.url, "snippet": r.snippet,
+                            "retrieved_at": r.retrieved_at.isoformat(),
+                            "published_at": r.published_at.isoformat() if r.published_at else None,
+                        } for r in results]
+                        advice = await _web_advice(ctx, lease, service, job, query, answer,
+                                                   web_citations)
+                        if advice is not None:
+                            answer = advice
+                            llm_calls = 2
+                if web_status == "failed":
+                    answer = (f"{NO_CASE_PHRASE}。联网搜索失败，未能获取外部参考；"
+                              "建议稍后重试或向负责人核实。")
+                elif web_status == "no_results":
+                    answer = (f"{NO_CASE_PHRASE}。联网搜索没有返回可用结果；"
+                              "建议向负责人核实公司口径。")
     elif not answer:
         answer = NO_CASE_PHRASE
 
@@ -206,7 +225,10 @@ async def handle_chat_reply(ctx, lease, job: AIJob):
 
 
 async def _web_advice(ctx, lease, service, job, query, no_case_answer, web_citations):
-    """no_case 分支的第 2 次 LLM：基于外部资料给有限建议；失败回退本地拼装。"""
+    """no_case 分支的第 2 次 LLM：基于外部资料给有限建议；失败回退本地拼装。
+
+    未知结果（超时/断连）记 unknown 保留核对依据；成功响应先持久化再解析。
+    """
     response2 = (job.result or {}).get("web_response")
     if response2 is None:
         if ctx.chat is None:
@@ -224,12 +246,17 @@ async def _web_advice(ctx, lease, service, job, query, no_case_answer, web_citat
         ]
         try:
             response2 = await ctx.chat.complete(messages, request_key)
-        except Exception:
-            await service.resolve_call(lease, call_id, "failed")
+        except ProviderError as error:
+            await service.resolve_call(lease, call_id,
+                                       "unknown" if error.uncertain else "failed")
             return _local_web_advice(no_case_answer, web_citations)
+        except Exception:
+            await service.resolve_call(lease, call_id, "unknown")
+            return _local_web_advice(no_case_answer, web_citations)
+        # 先持久化成功响应，再结算与解析（中断后可本地重处理，不重复付费）
+        await service.save_progress(lease, {"web_response": response2})
         await service.resolve_call(lease, call_id, "succeeded",
                                    usage=response2.get("usage") if isinstance(response2, dict) else None)
-        await service.save_progress(lease, {"web_response": response2})
     try:
         document = ctx.chat_document(response2)
         advice = str(document.get("answer") or "").strip()

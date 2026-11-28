@@ -21,6 +21,7 @@ type PaperView = {
   subjective_total?: number
   decision?: { verdict: string; reason: string; total_score: string; decided_at: string }
 }
+type Draft = { answer?: string; text_answer?: string }
 
 const STATUS_TEXT: Record<string, string> = {
   ready: '可开始作答', answering: '作答中', submitted: '已交卷 · 待人工评分', finalized: '已裁决',
@@ -31,57 +32,98 @@ export default function ExamTakingPage() {
   const [view, setView] = useState<PaperView | null>(null)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState('')
+  const [flushing, setFlushing] = useState(false)
   const [confirmUnanswered, setConfirmUnanswered] = useState<number | null>(null)
+  // 本地未保存输入（保存失败/冲突时保留，不丢用户内容）
+  const [draft, setDraft] = useState<Record<string, Draft>>({})
+  const draftRef = useRef<Record<string, Draft>>({})
+  const pendingRef = useRef<Map<string, Promise<void>>>(new Map())
   const versionRef = useRef(0)
+
+  const setLocal = (questionId: string, patch: Draft) => {
+    draftRef.current = {
+      ...draftRef.current,
+      [questionId]: { ...draftRef.current[questionId], ...patch },
+    }
+    setDraft(draftRef.current)
+  }
 
   const load = useCallback(async () => {
     try {
       const data = await get<PaperView>(`/exams/${paperId}`)
       setView(data)
       versionRef.current = data.paper.paper_version
+      return data
     } catch (e) {
       if (e instanceof ApiError && e.code === 'paper_not_ready') {
         setError('试卷尚未发布，请等待管理员核对发卷。')
       } else {
         setError(e instanceof ApiError ? e.message : '加载失败')
       }
+      return null
     }
   }, [paperId])
 
   useEffect(() => { void load() }, [load])
 
-  const saveOne = async (questionId: string, patch: { answer?: string; text_answer?: string }) => {
-    if (!view) return
-    setSaving(true); setError('')
-    try {
-      const result = await put<{ paper_version: number }>(`/exams/${paperId}/answers`, {
-        expected_version: versionRef.current,
-        answers: [{ question_id: questionId, ...patch }],
-      })
-      versionRef.current = result.paper_version
-      setView(v => v && {
-        ...v,
-        paper: { ...v.paper, paper_version: result.paper_version, status: v.paper.status === 'ready' ? 'answering' : v.paper.status },
-        questions: v.questions.map(q => q.id === questionId
-          ? { ...q, saved_answer: patch.answer ?? q.saved_answer, saved_text: patch.text_answer ?? q.saved_text }
-          : q),
-      })
-    } catch (e) {
-      if (e instanceof ApiError && e.code === 'version_conflict') {
-        setNotice('答案已在别处更新，已为你刷新最新试卷。')
-        await load()
-      } else {
-        setError(e instanceof ApiError ? e.message : '保存失败')
+  const saveOne = useCallback((questionId: string) => {
+    if (pendingRef.current.has(questionId)) return pendingRef.current.get(questionId)!
+    const body = draftRef.current[questionId]
+    if (!body) return Promise.resolve()
+    const promise = (async () => {
+      try {
+        const result = await put<{ paper_version: number }>(`/exams/${paperId}/answers`, {
+          expected_version: versionRef.current,
+          answers: [{ question_id: questionId, ...body }],
+        })
+        versionRef.current = result.paper_version
+        setSaveError('')
+        delete draftRef.current[questionId]
+        setDraft({ ...draftRef.current })
+        setView(v => v && {
+          ...v,
+          paper: {
+            ...v.paper, paper_version: result.paper_version,
+            status: v.paper.status === 'ready' ? 'answering' : v.paper.status,
+          },
+          questions: v.questions.map(q => q.id === questionId
+            ? { ...q, saved_answer: body.answer ?? q.saved_answer, saved_text: body.text_answer ?? q.saved_text }
+            : q),
+        })
+      } catch (e) {
+        if (e instanceof ApiError && e.code === 'version_conflict') {
+          // 刷新最新试卷，但保留本地未保存输入（用户内容优先）
+          const fresh = await load()
+          if (fresh) versionRef.current = fresh.paper.paper_version
+          setNotice('答案版本已在别处更新；已保留你的本地输入，请再次点击保存或交卷。')
+          setSaveError('存在未保存的修改（版本冲突），交卷前会重试保存。')
+        } else if (e instanceof ApiError && e.code === 'paper_locked') {
+          setSaveError('试卷已交卷或已结束，本次修改无法保存；已保留你的本地输入。')
+        } else {
+          setSaveError(`保存失败：${e instanceof ApiError ? e.message : '网络错误'}；已保留本地输入，交卷前将重试。`)
+        }
+      } finally {
+        pendingRef.current.delete(questionId)
       }
-    } finally {
-      setSaving(false)
-    }
-  }
+    })()
+    pendingRef.current.set(questionId, promise)
+    return promise
+  }, [paperId, load])
 
   const submit = async (confirm: boolean) => {
     setError(''); setNotice('')
+    setFlushing(true)
     try {
+      // 交卷前：触发所有未保存修改并等待全部在途保存结束
+      for (const questionId of Object.keys(draftRef.current)) {
+        if (!pendingRef.current.has(questionId)) saveOne(questionId)
+      }
+      await Promise.allSettled([...pendingRef.current.values()])
+      if (Object.keys(draftRef.current).length > 0) {
+        setError('仍有答案保存失败（见上方提示）。已保留你的输入，请重试保存后再交卷。')
+        return
+      }
       await post(`/exams/${paperId}/submit`, {
         idempotency_key: crypto.randomUUID(), confirm_unanswered: confirm,
       })
@@ -94,6 +136,8 @@ export default function ExamTakingPage() {
         return
       }
       setError(e instanceof ApiError ? e.message : '交卷失败')
+    } finally {
+      setFlushing(false)
     }
   }
 
@@ -108,8 +152,13 @@ export default function ExamTakingPage() {
   if (!view) return <div className="page muted">加载中…</div>
 
   const editable = view.paper.status === 'ready' || view.paper.status === 'answering'
-  const answeredCount = view.questions.filter(q =>
-    q.type === 'single_choice' ? q.saved_answer : (q.saved_text || '').trim()).length
+  const dirtyCount = Object.keys(draft).length
+  const answeredCount = view.questions.filter(q => {
+    const local = draft[q.id]
+    const savedAnswer = local?.answer ?? q.saved_answer
+    const savedText = local?.text_answer ?? q.saved_text
+    return q.type === 'single_choice' ? savedAnswer : (savedText || '').trim()
+  }).length
 
   return (
     <div className="page">
@@ -121,20 +170,22 @@ export default function ExamTakingPage() {
               {STATUS_TEXT[view.paper.status] || view.paper.status}
             </Badge>
             <span className="small muted" style={{ marginLeft: 8 }}>
-              已答 {answeredCount}/{view.questions.length} · 答案自动保存，刷新可恢复
+              已答 {answeredCount}/{view.questions.length} · 修改自动保存，刷新可恢复
             </span>
+            {dirtyCount > 0 && <Badge tone="amber">{dirtyCount} 处待保存</Badge>}
           </p>
         </div>
         <div className="row">
           <Link className="btn" to="/exams">返回</Link>
           {editable && (
-            <button className="btn primary" onClick={() => void submit(false)}>
-              <Send size={14} /> 交卷
+            <button className="btn primary" disabled={flushing} onClick={() => void submit(false)}>
+              <Send size={14} /> {flushing ? '保存并交卷中…' : '交卷'}
             </button>
           )}
         </div>
       </div>
       {error && <div className="alert error" role="alert">{error}</div>}
+      {saveError && <div className="alert warn" role="alert">{saveError}</div>}
       {notice && <div className="alert info">{notice}</div>}
 
       {view.objective && !editable && (
@@ -180,6 +231,7 @@ export default function ExamTakingPage() {
                 {i + 1}. {q.stem}
               </strong>
               <div className="spacer" />
+              {draft[q.id] && <Badge tone="amber">未保存</Badge>}
               <Badge tone={q.type === 'single_choice' ? 'blue' : 'accent'}>
                 {q.type === 'single_choice' ? '客观 · 单选' : '主观 · 场景题'}
               </Badge>
@@ -187,7 +239,7 @@ export default function ExamTakingPage() {
             {q.type === 'single_choice' ? (
               <div className="stack" style={{ gap: 6 }}>
                 {(['A', 'B', 'C', 'D'] as const).map(k => {
-                  const chosen = q.saved_answer === k
+                  const chosen = (draft[q.id]?.answer ?? q.saved_answer) === k
                   const reveal = !editable && view.decision
                   const isCorrect = reveal && q.correct_option === k
                   const isWrongPick = reveal && chosen && q.correct_option !== k
@@ -198,8 +250,8 @@ export default function ExamTakingPage() {
                               borderColor: chosen || isCorrect ? (isWrongPick ? 'var(--red)' : 'var(--accent)') : undefined,
                               background: isCorrect ? 'var(--green-soft)' : chosen ? 'var(--accent-soft)' : undefined,
                             }}
-                            disabled={!editable || saving}
-                            onClick={() => void saveOne(q.id, { answer: k })}>
+                            disabled={!editable || flushing}
+                            onClick={() => { setLocal(q.id, { answer: k }); void saveOne(q.id) }}>
                       <strong style={{ marginRight: 8 }}>{k}</strong>{q.options?.[k]}
                       {isCorrect && <CheckCircle2 size={14} color="var(--green)" style={{ marginLeft: 8 }} />}
                       {isWrongPick && <XCircle size={14} color="var(--red)" style={{ marginLeft: 8 }} />}
@@ -212,12 +264,14 @@ export default function ExamTakingPage() {
               </div>
             ) : (
               <div className="stack" style={{ gap: 6 }}>
-                <textarea className="textarea" rows={4} disabled={!editable || saving}
+                <textarea className="textarea" rows={4} disabled={!editable || flushing}
                           placeholder="请结合公司案例说明处理思路、条件差异与需要确认的事项…"
-                          defaultValue={q.saved_text || ''}
+                          value={draft[q.id]?.text_answer ?? q.saved_text ?? ''}
+                          onChange={e => setLocal(q.id, { text_answer: e.target.value })}
                           onBlur={e => {
-                            if (e.target.value !== (q.saved_text || '')) {
-                              void saveOne(q.id, { text_answer: e.target.value })
+                            const local = draft[q.id]?.text_answer
+                            if (local !== undefined && local !== (q.saved_text || '')) {
+                              void saveOne(q.id)
                             }
                           }} />
                 {view.decision && (
@@ -249,7 +303,7 @@ export default function ExamTakingPage() {
           </p>
           <div className="dialog-actions">
             <button className="btn" onClick={() => setConfirmUnanswered(null)}>继续作答</button>
-            <button className="btn primary" onClick={() => void submit(true)}>确认交卷</button>
+            <button className="btn primary" disabled={flushing} onClick={() => void submit(true)}>确认交卷</button>
           </div>
         </Dialog>
       )}

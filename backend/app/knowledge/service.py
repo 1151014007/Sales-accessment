@@ -1,4 +1,4 @@
-"""资料管理服务：预览、幂等提交、维护与向量索引。"""
+﻿"""资料管理服务：预览、幂等提交、维护与向量索引。"""
 from pathlib import Path
 from uuid import UUID
 
@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from app.contracts import Actor, DomainError, require_admin
 from app.core.clock import Clock
 from app.core.db import Database
+from app.jobs.service import JobService
 from app.knowledge.importer import file_hash, parse_upload
 from app.knowledge.models import ImportBatch, KnowledgeItem
 from app.providers.embeddings import validate_embedding
@@ -123,6 +124,14 @@ class KnowledgeService:
                 await session.scalars(select(KnowledgeItem.row_number)
                                       .where(KnowledgeItem.file_hash == batch.file_hash))
             )
+            # 索引策略先定：云+向量可用 → 入队 embed_knowledge（queued）；
+            # 向量可用但云关闭 → pending（等待开启后 reindex）；未配置 → keyword 降级
+            if self.embedder is not None and self.cfg.cloud_enabled:
+                initial_status = "queued"
+            elif self.embedder is None:
+                initial_status = "keyword"
+            else:
+                initial_status = "pending"
             created = []
             for row in rows:
                 if not row.get("valid") or row["row"] in existing_rows:
@@ -143,7 +152,7 @@ class KnowledgeService:
                     content_type=row.get("content_type", ""),
                     status="active",
                     version=1,
-                    embedding_status="pending",
+                    embedding_status=initial_status,
                 )
                 session.add(item)
                 created.append(item)
@@ -154,10 +163,14 @@ class KnowledgeService:
                 select(func.count()).select_from(KnowledgeItem)
                 .where(KnowledgeItem.file_hash == batch.file_hash)
             )
-            # 离线/未配置向量时直接标记降级，不阻塞导入
-            if self.embedder is None:
-                for item in created:
-                    item.embedding_status = "keyword"
+            if initial_status == "queued":
+                jobs = JobService(self.db, self.cfg, self.clock)
+                await jobs.enqueue(
+                    session, actor.user_id, "embed_knowledge",
+                    {"item_ids": [str(i.id) for i in created],
+                     "versions": {str(i.id): i.version for i in created}},
+                    f"embed-{batch.file_hash[:16]}",
+                )
             return {**public_batch(batch), "items": [public_item(i) for i in created]}
 
     # --- 向量索引 -----------------------------------------------------------
@@ -200,6 +213,41 @@ class KnowledgeService:
             ))
             done = await self.embed_items(session, items)
             return {"indexed": done, "pending": len(items) - done}
+
+    async def reindex(self, actor: Actor, item_ids: list[UUID] | None = None,
+                      include_keyword: bool = False) -> dict:
+        """管理员可操作的向量重建入口：按资料 ID+版本派发，排队状态可见。"""
+        require_admin(actor)
+        if self.embedder is None:
+            raise DomainError(409, "embedding_unconfigured", "向量模型未配置，无法建立语义索引")
+        if not self.cfg.cloud_enabled:
+            raise DomainError(409, "cloud_disabled", "云调用未启用，索引任务不能入队")
+        async with self.db.session() as session:
+            stmt = select(KnowledgeItem)
+            if item_ids:
+                stmt = stmt.where(KnowledgeItem.id.in_(item_ids))
+            else:
+                statuses = ["pending", "failed", "queued"]
+                if include_keyword:
+                    statuses.append("keyword")
+                stmt = stmt.where(KnowledgeItem.status == "active",
+                                  KnowledgeItem.embedding_status.in_(statuses))
+            items = list(await session.scalars(stmt.limit(500)))
+            if not items:
+                return {"queued": 0, "job": None}
+            for item in items:
+                item.embedding_status = "queued"
+            jobs = JobService(self.db, self.cfg, self.clock)
+            job = await jobs.enqueue(
+                session, actor.user_id, "embed_knowledge",
+                {"item_ids": [str(i.id) for i in items],
+                 "versions": {str(i.id): i.version for i in items}},
+                f"reindex-{self.clock.now().timestamp()}",
+            )
+            await session.flush()
+            from app.jobs.service import public_job
+
+            return {"queued": len(items), "job": public_job(job)}
 
     # --- 查询与维护 ---------------------------------------------------------
 

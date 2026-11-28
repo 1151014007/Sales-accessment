@@ -21,14 +21,15 @@ async def handle_generate_questions(ctx, lease, job: AIJob):
 
     response = job.response
     if response is None:
+        chat = ctx.chat
+        if chat is None:
+            # 未配置模型：不预留调用账本，直接确定性失败
+            await service.finish(lease, "failed", error_code="chat_unavailable",
+                                 error_message="聊天模型未配置")
+            return
         input_hash = digest({"purpose": "generate_questions", "bank_id": str(bank_id),
                              "count": count, "evidence": [e["item_id"] for e in evidence]})
         call_id, request_key = await service.prepare_dispatch(lease, input_hash)
-        chat = ctx.chat
-        if chat is None:
-            await service.record_failure(lease, call_id, "failed", "chat_unavailable",
-                                         "聊天模型未配置")
-            return
         messages = [
             {"role": "system", "content": GENERATE_SYSTEM},
             {"role": "user", "content": generate_user_prompt(evidence, count)},
@@ -86,14 +87,14 @@ async def handle_generate_exam_questions(ctx, lease, job: AIJob):
 
     response = job.response
     if response is None:
+        chat = ctx.chat
+        if chat is None:
+            await service.finish(lease, "failed", error_code="chat_unavailable",
+                                 error_message="聊天模型未配置")
+            return
         input_hash = digest({"purpose": "generate_exam_questions", "paper_id": str(paper_id),
                              "count": count, "evidence": [e["item_id"] for e in evidence]})
         call_id, request_key = await service.prepare_dispatch(lease, input_hash)
-        chat = ctx.chat
-        if chat is None:
-            await service.record_failure(lease, call_id, "failed", "chat_unavailable",
-                                         "聊天模型未配置")
-            return
         from app.questions.prompts import EXAM_VARIANT_SYSTEM, exam_variant_prompt
 
         messages = [
@@ -199,7 +200,7 @@ async def handle_generate_exam_questions(ctx, lease, job: AIJob):
 
 
 async def handle_embed_knowledge(ctx, lease, job: AIJob):
-    """为待索引资料建立向量；调用前记账，未知不重发。"""
+    """按任务快照（资料 ID+版本）分批建向量；每批一次账本调用，成功批即检查点。"""
     service: JobService = ctx.service
     embedder = ctx.embedder
     if embedder is None:
@@ -207,27 +208,96 @@ async def handle_embed_knowledge(ctx, lease, job: AIJob):
                              error_message="向量模型未配置")
         return
     from app.knowledge.models import KnowledgeItem
-    from app.knowledge.service import KnowledgeService
 
-    input_hash = digest({"kind": "embed", "job": str(job.id)})
-    call_id, request_key = await service.prepare_dispatch(lease, input_hash)
-    knowledge = KnowledgeService(ctx.db, ctx.cfg, ctx.clock, embedder=embedder)
-    try:
-        async with ctx.db.session() as session:
+    snapshot = job.input_snapshot or {}
+    item_ids = snapshot.get("item_ids")
+    versions = snapshot.get("versions") or {}
+    async with ctx.db.session() as session:
+        if item_ids:
             items = list(await session.scalars(
-                select(KnowledgeItem).where(KnowledgeItem.embedding_status == "pending")
-                .limit(32)))
-            if not items:
-                await service.record_success(lease, call_id, {"skipped": True})
-                await service.finish(lease, "succeeded", {"indexed": 0})
-                return
-            done = await knowledge.embed_items(session, items, embedder=embedder)
-    except Exception as error:
-        await service.record_failure(lease, call_id, "needs_check",
-                                     "provider_result_unknown", str(error)[:200])
+                select(KnowledgeItem).where(KnowledgeItem.id.in_([UUID(i) for i in item_ids]))))
+        else:  # 旧任务兼容：无快照时取待索引队列
+            items = list(await session.scalars(
+                select(KnowledgeItem)
+                .where(KnowledgeItem.embedding_status.in_(["pending", "queued"])).limit(32)))
+        # 版本不一致的资料跳过（引用与索引版本必须一致），留待重新派发
+        targets = [i for i in items
+                   if not versions or versions.get(str(i.id), i.version) == i.version]
+    if not targets:
+        await service.finish(lease, "succeeded", {"indexed": 0, "skipped_version": len(items)})
         return
-    await service.record_success(lease, call_id, {"indexed": done})
-    await service.finish(lease, "succeeded", {"indexed": done})
+
+    indexed = 0
+    failed_ids: list[str] = []
+    unknown = False
+    for start in range(0, len(targets), 16):
+        chunk = targets[start:start + 16]
+        texts = [f"{item.question}\n{item.answer}" for item in chunk]
+        call_id, _ = await service.prepare_dispatch(
+            lease, digest({"step": "embed-batch", "job": str(job.id),
+                           "items": [str(i.id) for i in chunk]}),
+            category="embedding")
+        try:
+            vectors = await embedder.embed(texts)
+        except ValueError:
+            await service.resolve_call(lease, call_id, "failed")
+            failed_ids.extend(str(i.id) for i in chunk)
+            await _mark_embedding(ctx, chunk, "failed")
+            continue
+        except Exception:  # 超时/断连：未知结果，保留可核对
+            await service.resolve_call(lease, call_id, "unknown")
+            unknown = True
+            await _mark_embedding(ctx, chunk, "failed")
+            failed_ids.extend(str(i.id) for i in chunk)
+            continue
+        await service.resolve_call(lease, call_id, "succeeded")
+        ok, chunk_failed = await _store_embeddings(ctx, chunk, vectors, embedder)
+        indexed += ok
+        failed_ids.extend(chunk_failed)
+    result = {"indexed": indexed, "failed": len(failed_ids), "total": len(targets)}
+    if unknown:
+        await service.finish(lease, "needs_check", result,
+                             error_code="provider_result_unknown",
+                             error_message="部分向量批次结果未知，等待人工核对；不自动重发")
+    elif failed_ids:
+        await service.finish(lease, "failed", result, error_code="embedding_partial_failed",
+                             error_message=f"{len(failed_ids)} 条资料索引失败，可 reindex 重试")
+    else:
+        await service.finish(lease, "succeeded", result)
+
+
+async def _mark_embedding(ctx, items, status: str):
+    from app.knowledge.models import KnowledgeItem
+
+    async with ctx.db.session() as session:
+        for item in items:
+            row = await session.get(KnowledgeItem, item.id)
+            if row is not None:
+                row.embedding_status = status
+
+
+async def _store_embeddings(ctx, items, vectors, embedder):
+    """校验并写入向量；返回 (成功条数, 失败ID列表)；失败条目保留旧向量并标记 failed。"""
+    from app.providers.embeddings import validate_embedding
+
+    done = 0
+    failed: list[str] = []
+    async with ctx.db.session() as session:
+        for item, vec in zip(items, vectors):
+            row = await session.get(type(item), item.id)
+            if row is None:
+                continue
+            try:
+                validate_embedding(vec, ctx.cfg.text_embedding_dimension)
+            except ValueError:
+                row.embedding_status = "failed"
+                failed.append(str(row.id))
+                continue
+            row.embedding = vec
+            row.embedding_model = getattr(embedder, "model", "")
+            row.embedding_status = "done"
+            done += 1
+    return done, failed
 
 
 HANDLERS = {

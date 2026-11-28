@@ -6,7 +6,7 @@
 | --- | --- | --- | --- |
 | PostgreSQL 17 + pgvector | 容器 `ecommerce-sales-training-db-1` | 127.0.0.1:15437 | 独立卷 `ecommerce-sales-training_training-db`；initdb 自动建 `sales_training_test` 并在两库启用 `vector` 扩展 |
 | API (FastAPI/uvicorn) | 容器 `ecommerce-sales-training-api-1` 或宿主进程 | 127.0.0.1:18006 | 启动时自动 `alembic upgrade head` + `scripts.bootstrap`（容器 CMD） |
-| worker | 容器 `ecommerce-sales-training-worker-1` 或宿主进程 | — | `python -m app.worker`，单并发轮询 SQL 任务队列 |
+| worker | 容器 `ecommerce-sales-training-worker-1` 或宿主进程 | — | `python -m app.jobs.worker`（`--drain` 处理完队列退出），单并发轮询 SQL 任务队列 |
 | Web (nginx/Vite) | 容器 `ecommerce-sales-training-web-1` 或 `npm run dev` | 127.0.0.1:18086 | nginx 反代 `/api`、`/health` 到 api:8000 |
 
 Compose 项目名 `ecommerce-sales-training`；所有端口只绑定 127.0.0.1；与其他项目容器/卷/数据库完全隔离。
@@ -15,11 +15,15 @@ Compose 项目名 `ecommerce-sales-training`；所有端口只绑定 127.0.0.1�
 
 ```bash
 docker compose up -d            # 启动全栈（db→api(迁移+bootstrap)→worker→web）
-docker compose restart          # 重启验证：账号/进度/试卷/会话全部持久化在数据库卷
+docker compose restart api worker web   # 重启应用层（保留 db；restart 全栈会因 db 健康检查失序触发重试日志）
 docker compose logs -f api worker
 docker compose down             # 停止（保留数据卷）
 docker compose down -v          # 停止并删除数据卷（危险：清空数据库）
 ```
+
+worker 为单并发轮询循环：启动时若数据库尚未就绪会记录连接错误并自动重试，属预期行为；
+`python -m app.jobs.worker --drain` 可用于容器化离线集成检查（处理完队列即退出）。
+真实 worker 消费链路的零外发验证：`pwsh scripts/verify_worker_docker.ps1`（独立探针库，模型 Key 置空）。
 
 宿主开发模式见 README「快速开始」4B。
 
@@ -56,7 +60,7 @@ docker compose down -v          # 停止并删除数据卷（危险：清空数�
 | 症状 | 处理 |
 | --- | --- |
 | api 启动报 “Prepare the independent database…” | `.env` 缺失/不完整：运行 `configure_local.py` 后重启 |
-| 组卷/问答一直 queued | worker 未运行（`docker compose ps` 查看 worker；宿主模式运行 `python -m app.worker`） |
+| 组卷/问答一直 queued | worker 未运行（`docker compose ps -a` 查看 worker；宿主模式运行 `python -m app.jobs.worker`；离线集成检查 `pwsh scripts/verify_worker_docker.ps1`） |
 | 生成任务 failed(config_changed) | 模型配置变更导致配置哈希不一致：属预期防护，需管理员显式重新发起 |
 | needs_check 任务 | 有未知付费结果：核对供应商账单后在管理页人工结算；系统不会自动重发 |
 | 检索显示“关键词降级” | 向量 Key 未配置或云关闭：属预期降级，界面如实标注检索模式 |

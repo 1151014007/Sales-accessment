@@ -23,8 +23,9 @@ const LEARNER_USER = process.env.E2E_LEARNER_USER || 'demo-learner'
 const LEARNER_PASSWORD = process.env.E2E_LEARNER_PASSWORD || ''
 
 function runWorker() {
-  execFileSync('C:/Users/123/.local/bin/uv.exe',
-    ['run', 'python', '-m', 'scripts.e2e_worker'],
+  const args = ['run', 'python', '-m', 'scripts.e2e_worker']
+  if (process.env.E2E_DATABASE_URL) args.push('--database-url', process.env.E2E_DATABASE_URL)
+  execFileSync('C:/Users/123/.local/bin/uv.exe', args,
     { cwd: BACKEND_DIR, stdio: 'inherit', timeout: 180_000 })
 }
 

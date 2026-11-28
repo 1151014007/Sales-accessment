@@ -96,7 +96,8 @@ async def test_budget_zero_blocks_even_when_cloud_on(db, settings, clock):
     cfg = settings.model_copy(update={"cloud_enabled": True, "cloud_daily_call_limit": 0})
     service = JobService(db, cfg, clock)
     with pytest.raises(Exception) as info:
-        await service.enqueue(uuid4(), "generate_questions", {"x": 1}, f"key-{uuid4().hex[:6]}")
+        await service.enqueue_detached(uuid4(), "generate_questions", {"x": 1},
+                                       f"key-{uuid4().hex[:6]}")
     assert getattr(info.value, "code", "") == "budget_exceeded"
 
 

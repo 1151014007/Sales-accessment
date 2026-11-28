@@ -27,24 +27,29 @@ class Retriever:
         self.embedder = embedder
 
     async def search(self, query: str, limit: int = 5,
-                     qvec: list[float] | None = None) -> list[Evidence]:
-        return (await self.search_with_mode(query, limit, qvec=qvec)).evidence
+                     qvec: list[float] | None = None, model: str | None = None) -> list[Evidence]:
+        return (await self.search_with_mode(query, limit, qvec=qvec, model=model)).evidence
 
     async def search_with_mode(self, query: str, limit: int = 5,
-                               qvec: list[float] | None = None) -> SearchOutcome:
+                               qvec: list[float] | None = None,
+                               model: str | None = None) -> SearchOutcome:
+        """model 用于隔离不同向量模型的索引：离线替身向量与真实 BGE 向量不混用。"""
         query = (query or "").strip()
         if not query:
             return SearchOutcome(mode="keyword", evidence=[])
         limit = max(1, min(limit, 20))
+        if model is None and self.embedder is not None:
+            model = getattr(self.embedder, "model", None)
         if qvec is None:
             qvec = await self._query_vector(query)
-        if qvec is not None:
+        if qvec is not None and model:
             async with self.db.session() as session:
                 distance = KnowledgeItem.embedding.cosine_distance(qvec)
                 result = await session.execute(
                     select(KnowledgeItem, distance.label("dist"))
                     .where(KnowledgeItem.status == "active",
-                           KnowledgeItem.embedding.isnot(None))
+                           KnowledgeItem.embedding.isnot(None),
+                           KnowledgeItem.embedding_model == model)
                     .order_by(distance)
                     .limit(limit)
                 )

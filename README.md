@@ -37,7 +37,7 @@ cd .. && docker compose up -d --build
 
 # 4B) 或本地开发模式
 cd backend && uv run uvicorn app.main:app --host 127.0.0.1 --port 18006   # API
-cd backend && uv run python -m app.worker                                  # AI 任务 worker
+cd backend && uv run python -m app.jobs.worker                             # AI 任务 worker（--drain 处理完队列即退出）
 cd frontend && npm install && npm run dev                                  # Web (18086)
 ```
 

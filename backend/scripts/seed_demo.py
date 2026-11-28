@@ -113,20 +113,38 @@ async def seed(database_url: str | None = None):
             print(f"题库已发布：{published['question_count']} 题")
 
         # 3) 演示学员：注册满 9 天（测试夹具，非产品接口能力）
+        db_name = (database_url or cfg.database_url).rsplit("/", 1)[-1]
         async with db.session() as session:
             learner = await session.scalar(select(User).where(User.username == DEMO_LEARNER))
             if learner is None:
-                password = secrets.token_urlsafe(12)
+                import os
+
+                password = os.environ.get("SEED_DEMO_LEARNER_PASSWORD") or secrets.token_urlsafe(12)
                 learner = User(username=DEMO_LEARNER, password_hash=hash_password(password),
                                display_name="演示学员（训练样例）", role="learner",
                                registered_at=clock.now() - timedelta(days=9))
                 session.add(learner)
-                accounts["demo_learner"] = {"username": DEMO_LEARNER, "password": password,
-                                            "note": "演示账号；registered_at 为种子回溯9天的测试夹具"}
+                entry = {"username": DEMO_LEARNER, "password": password,
+                         "note": "演示账号；registered_at 为种子回溯9天的测试夹具"}
+                accounts.setdefault("databases", {}).setdefault(db_name, {})["demo_learner"] = entry
+                accounts["demo_learner"] = entry
                 _save_accounts(accounts)
-                print(f"演示学员 {DEMO_LEARNER} 已创建；密码写入 {ACCOUNTS_FILE}")
+                print(f"演示学员 {DEMO_LEARNER} 已创建（库 {db_name}）；密码写入 {ACCOUNTS_FILE}")
             else:
-                print(f"演示学员 {DEMO_LEARNER} 已存在，保持不变")
+                # 演示库维护：显式提供 SEED_DEMO_LEARNER_PASSWORD 时可重置演示学员密码
+                import os
+
+                reset_pw = os.environ.get("SEED_DEMO_LEARNER_PASSWORD")
+                if reset_pw:
+                    learner.password_hash = hash_password(reset_pw)
+                    entry = {"username": DEMO_LEARNER, "password": reset_pw,
+                             "note": "演示账号；registered_at 为种子回溯9天的测试夹具"}
+                    accounts.setdefault("databases", {}).setdefault(db_name, {})["demo_learner"] = entry
+                    accounts["demo_learner"] = entry
+                    _save_accounts(accounts)
+                    print(f"演示学员 {DEMO_LEARNER} 密码已重置（库 {db_name}）")
+                else:
+                    print(f"演示学员 {DEMO_LEARNER} 已存在（库 {db_name}），保持不变")
         print("种子完成。账号信息（不含管理员密码）在 .local/accounts.json")
     finally:
         await db.close()

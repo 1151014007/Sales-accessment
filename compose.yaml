@@ -1,4 +1,4 @@
-﻿name: ecommerce-sales-training
+name: ecommerce-sales-training
 services:
   db:
     image: pgvector/pgvector:pg17
@@ -45,7 +45,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://training:${POSTGRES_PASSWORD}@db:5432/sales_training
       TEST_DATABASE_URL: postgresql+asyncpg://training:${POSTGRES_PASSWORD}@db:5432/sales_training_test
-    command: ["python", "-m", "app.worker"]
+    command: ["python", "-m", "app.jobs.worker"]
     depends_on:
       db:
         condition: service_healthy
