@@ -105,3 +105,23 @@ E2E 已迁移到独立 `sales_training_e2e_test` 库（重建+迁移+种子）�
 Codex round1 套件 **8 passed**、round2 套件 **2 passed**；`npm test` 15 passed；`npm run build` 成功；
 Docker 三镜像重建后 worker running / api healthy / web running；两浏览器探针均 exit 0；
 隔离库 E2E **9 passed**（截图重新生成）；`verify_release` 全 OK；真实云账本保持 文本1/向量1/搜索0，本轮零新增付费调用。
+
+## 11. 第四轮修复（保存失败限次与停止，提交 edcfcc3，基线 bcb0b05）
+
+问题：持续 503/网络失败或持续 version_conflict 时，保存链在 finally 中无条件递归补存，形成无界自动重试。
+
+修复（仅 `frontend/src/pages/ExamTaking.tsx` 与其测试）：
+- `doSave` 返回明确结果 `ok / ok_more / conflict / stop`；仅“成功且存在更新修订”或“有限冲突重试（≤2 次）”才链式补存。
+- 普通失败（503/网络）与冲突超限立即 `stop`：保留最新输入、显示“已停止自动重试”与**显式“重试保存”按钮**；交卷排空跳过已停止题目并立即阻止交卷。
+- 页面卸载/切换试卷（`disposedRef` + inflight 清理）后不再派发旧保存链。
+- 保留已通过行为：在途编辑补存最新版、客观快改选最终值、慢网交卷顺序、paper_locked 终态。
+
+验证（命令 → 结果）：
+- `npm test` → **18 passed**（新增 4 项：持续 503 停止+显式重试成功+交卷恢复、连续 409 限次停止、卸载后零派发；原 15 项全保留）
+- `npm run build` → 成功（324.15 kB）
+- `node review/round3/probe_save_retry_loop.cjs` → server_error `1→1`、version_conflict `3→3`、`automatic_loop_without_user_action=false`、`latest_input_retained=true`，**exit 0**
+- `node review/round2/probe_draft_overwrite.cjs` → `latest_input_lost=false`，exit 0（行为保留）
+- `node review/probe_exam_submit.cjs` → `not_reproduced`，exit 0（行为保留）
+- 后端无改动复跑：`pytest -q` **135 passed**；`ruff` 全绿
+- Docker web 镜像重建后，三轮探针均在容器页面（127.0.0.1:18086）复测通过
+- 真实云账本保持 文本1/向量1/搜索0；零新增付费调用；未推送
