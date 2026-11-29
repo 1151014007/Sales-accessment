@@ -104,7 +104,7 @@ test.describe.serial('导购培训平台端到端验收', () => {
 
     // 提交申请
     await page.getByRole('button', { name: /申请最终考核/ }).click()
-    await expect(page.getByText('待管理员审批')).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByText('待管理员审批', { exact: true })).toBeVisible({ timeout: 15_000 })
     await logout(page)
   })
 
