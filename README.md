@@ -1,5 +1,7 @@
 # 电商导购培训平台（ecommerce-sales-training-platform）
 
+[![CI](https://github.com/1151014007/Sales-accessment/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/1151014007/Sales-accessment/actions/workflows/ci.yml)
+
 轻量级电商导购培训 Web 应用：围绕公司已审核的聊天案例（RAG 资料）完成**自由学习、最终考核、私有销售问答**。独立 FastAPI + React + PostgreSQL/pgvector 工程，Linear 风格界面，单并发轻量 SQL 任务 worker，无 Redis/Celery/LangGraph。
 
 > 本仓库中的样例数据（`data/sample/服饰导购培训样例.csv`）为**训练样例政策**，仅用于演示与验收，不代表任何公司真实制度。
@@ -10,7 +12,23 @@
 - **仅最终考核需要申请**：注册满 **168 小时** 且刷完绑定题库版本的全部题目（首考）；未通过后从管理员 `failed` 裁决时间起 **24 小时**后可再申请补考。申请被拒不触发 24h。
 - 每卷 **20 题 = 16 道原始单选客观题 + 4 道 AI 变式主观题**（80/20）。客观 60 分由系统判（Decimal 保留 2 位）；主观 4 题各 0–10 分由**管理员人工评分**；最终通过与否由**管理员显式裁决**并写原因，总分不自动发布通过结论。
 - 学员首次学习绑定一个已发布题库版本；新版题库发布不使老学员资格倒退。试卷题面/答案/来源/评分要点为**快照**，发卷后资料变更不影响。
-- 销售问答**优先内部 RAG**（1024 维 pgvector 语义检索，未配置时明确降级关键词）：`internal_case` / `related_case` / `no_case` 三种模式；无依据时固定说明**“当前知识库中未检索到可直接适用的案例”**；无有效引用绝不输出 internal_case；联网搜索仅作辅助建议（最多 1 次/轮、3 条来源），不冒充公司结论；聊天回复不自动进入知识库，仅可标记“待补案例”。
+- 销售问答**优先内部 RAG**（1024 维 pgvector 语义检索，未配置时明确降级关键词）：`internal_case` / `related_case` / `no_case` 三种模式；无依据时固定说明**“当前知识库中未检索到可直接适用的案例”**；无有效引用绝不输出 internal_case；联网搜索仅作辅助建议（每轮最多 1 次搜索 HTTP 请求、最多展示 3 条来源），不冒充公司结论；聊天回复不自动进入知识库，仅可标记“待补案例”。
+
+## 界面预览（运行中的样例流程）
+
+| 学习与解析 | 错题本 |
+| --- | --- |
+| ![学习逐题反馈](docs/screenshots/03-learning-feedback.png) | ![错题本](docs/screenshots/04-wrong-questions.png) |
+
+| 资格与申请 | 正式作答 |
+| --- | --- |
+| ![考核资格](docs/screenshots/05-exam-eligibility.png) | ![正式作答](docs/screenshots/07-exam-taking.png) |
+
+| 管理员阅卷 | RAG 问答引用 |
+| --- | --- |
+| ![人工评分与裁决](docs/screenshots/08-admin-grading.png) | ![内部案例引用](docs/screenshots/10-assistant-internal-case.png) |
+
+更多：[资料导入](docs/screenshots/01-admin-knowledge.png)、[题库管理](docs/screenshots/02-admin-banks.png)、[组卷核对](docs/screenshots/06-admin-paper-draft.png)、[未通过结果与补考等待](docs/screenshots/09-exam-result-retake.png)、[无案例声明与未启用联网时的降级提示](docs/screenshots/11-assistant-no-case.png)、[待补案例](docs/screenshots/12-admin-gaps.png)、[1280 宽度](docs/screenshots/13-responsive-1280.png)、[375 宽度](docs/screenshots/14-responsive-375.png)。
 
 ## 快速开始
 
@@ -94,22 +112,6 @@ cd backend && uv run python -m scripts.verify_release
 
 详细结果见 [docs/verification.md](docs/verification.md)，运维说明见 [docs/operations.md](docs/operations.md)。
 
-## 界面截图（1440×960，真实运行数据）
-
-| 学习与解析 | 错题本 |
-| --- | --- |
-| ![学习逐题反馈](docs/screenshots/03-learning-feedback.png) | ![错题本](docs/screenshots/04-wrong-questions.png) |
-
-| 资格与申请 | 正式作答 |
-| --- | --- |
-| ![考核资格](docs/screenshots/05-exam-eligibility.png) | ![正式作答](docs/screenshots/07-exam-taking.png) |
-
-| 管理员阅卷 | RAG 问答引用 |
-| --- | --- |
-| ![人工评分与裁决](docs/screenshots/08-admin-grading.png) | ![内部案例引用](docs/screenshots/10-assistant-internal-case.png) |
-
-更多：[资料导入](docs/screenshots/01-admin-knowledge.png)、[题库管理](docs/screenshots/02-admin-banks.png)、[组卷核对](docs/screenshots/06-admin-paper-draft.png)、[未通过结果与补考等待](docs/screenshots/09-exam-result-retake.png)、[无案例固定话术与联网缺项](docs/screenshots/11-assistant-no-case.png)、[待补案例](docs/screenshots/12-admin-gaps.png)、[1280 宽度](docs/screenshots/13-responsive-1280.png)、[375 宽度](docs/screenshots/14-responsive-375.png)。
-
 ## 架构
 
 ```
@@ -124,7 +126,8 @@ backend/app/
   chat/       私有多轮会话、三模式RAG问答、引用校验、注入防护、待补案例标记
   jobs/       AIJob/AICall账本、租约+fence、幂等入队、未知needs_check不重发、
               reprocess复用已存响应、admin reconcile人工结算、单并发SQL worker
-  providers/  AliyunChat(Token Plan)、SiliconFlowEmbedder(1024维校验)、TavilySearch
+  providers/  AliyunChat(Token Plan)、SiliconFlowEmbedder(1024维校验)、
+              AliyunSearch(Responses原生搜索)、TavilySearch(可选)
 frontend/src/
   pages/      Learning、Exams、ExamTaking、Assistant、AdminKnowledge(资料/题库/待补案例)、
               AdminExams(审批/组卷核对/评分/裁决)、AdminJobs(账本/重处理/结算)

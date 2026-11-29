@@ -169,3 +169,14 @@ Docker 三镜像重建后 worker running / api healthy / web running；两浏览
 `CLOUD_ENABLED=false`、`CLOUD_BULK_ENABLED=false`、日次数/token 预算0继续保留，不让配置变更自动产生后台消费。本轮未重跑浏览器E2E/三轮交卷探针（上一节为最近一次证据，前端产品代码未改），也未对每一种真实业务提示词付费联调。
 
 独立回归首次从外部文件路径直接运行 pytest 时，因未指定项目配置/模块入口发生 `tests` 导入失败；改用 `uv run python -m pytest -c pyproject.toml <外部用例>` 后10项全通过，未修改用例或放宽断言。
+
+## 14. GitHub 发布前复核（2026-11-29）
+
+目标仓库：[`1151014007/Sales-accessment`](https://github.com/1151014007/Sales-accessment)，发布分支 `main`。
+
+- 后端重新全量复跑：**151 passed / 96.43s**；Ruff、Alembic check 和 `verify_release` 均通过。
+- 前端锁文件安装后 **18 passed / 8.09s**，TypeScript/Vite 构建成功。Windows 全局 npm 缓存曾因权限失败，改用被 Git 忽略的项目 `.local/npm-cache` 后成功；依赖版本未变。
+- 隔离端到端：**9 passed / 33.5s**，生成14张图。检查发现响应式截图等待了静态标题、未等待资料加载；补充 `24/24` 实际进度断言并重新运行，更新1280/375两张公开预览。没有修改产品业务逻辑。
+- 临时测试库已删除；6张业务表内容摘要、已有账号文件、私有配置和真实云账本前后相同。产品 Docker 服务已恢复，Web HTTP200，零新增付费调用。
+- 首次发布前扫描全部16个既有提交、259个唯一文件对象：未发现真实密钥、常见服务商凭据格式或被提交的 `.env/.local` 路径。私有配置、云响应与账本、账号密码、原始业务数据和本地工具不进入仓库；公开内容为源码、空密钥模板、训练样例、文档和预览图。
+- README 预览区已前置，核对全部本地文档/图片引用，并链接 GitHub CI 动态状态。远端工作流结果以仓库 Actions 为准，不能将本地通过当成远端通过。
