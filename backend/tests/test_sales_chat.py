@@ -359,6 +359,43 @@ async def test_content_length_limit(chat_env):
 
 # --- Tavily 适配器协议（离线 MockTransport） --------------------------------
 
+
+@pytest.mark.parametrize("has_tool", [True, False])
+async def test_native_search_worker_preserves_boundary_and_usage(chat_env, has_tool):
+    from app.jobs.models import AICall
+    from app.providers.web_search import AliyunSearch
+    from tests.test_aliyun_search import response_payload
+
+    env = chat_env
+    env.cfg.web_search_enabled = True
+    payload = response_payload()
+    if not has_tool:
+        payload["output"] = payload["output"][1:]
+    env.search = AliyunSearch(env.cfg, transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json=payload)))
+    env.chat.payloads = [json.dumps({"mode": "no_case", "answer": "无内部案例",
+        "citation_ids": [], "search_query": "跨境电商 关税 行业参考"}),
+        json.dumps({"answer": "外部参考需核实，请向主管确认公司口径。"})]
+    try:
+        session_id = await new_session(env)
+        sent = (await send_message(env, session_id, "跨境订单关税谁承担")).json()
+        await make_worker(env).run_once()
+        message = (await env.alice.get(
+            f"/api/v1/chat/messages/{sent['assistant_message_id']}")).json()
+        assert message["answer_mode"] == "no_case"
+        assert NO_CASE_PHRASE in message["content"]
+        assert message["web_status"] == ("ok" if has_tool else "failed")
+        assert len(message["web_citations"]) == (2 if has_tool else 0)
+        async with env.db.session() as session:
+            calls = list(await session.scalars(select(AICall).where(AICall.category == "search")))
+        assert len(calls) == 1
+        assert calls[0].state == ("succeeded" if has_tool else "failed")
+        assert calls[0].provider_usage["total_tokens"] == 150
+        assert calls[0].provider_usage["tool_usage"]["web_search"]["count"] == 1
+    finally:
+        env.cfg.web_search_enabled = False
+        await env.search.http.aclose()
+
 def test_tavily_adapter_request_and_mapping():
     import asyncio
 

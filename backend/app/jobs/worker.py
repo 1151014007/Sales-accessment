@@ -30,9 +30,9 @@ def default_embedder(cfg):
 
 def default_search(cfg):
     if cfg.web_search_enabled and cfg.web_search_configured and cfg.cloud_enabled:
-        from app.providers.web_search import TavilySearch
+        from app.providers.web_search import create_search
 
-        return TavilySearch(cfg)
+        return create_search(cfg)
     return None
 
 

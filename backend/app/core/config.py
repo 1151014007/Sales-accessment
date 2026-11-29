@@ -48,9 +48,10 @@ class Settings(BaseSettings):
     text_embedding_model: str = "BAAI/bge-m3"
     text_embedding_dimension: int = 1024
 
-    # 联网搜索：Key 需用户另提供；缺失时明确提示未配置。
+    # 原生联网复用同一 Token Plan Key；Tavily 仅为可选替换。
     web_search_enabled: bool = False
-    web_search_provider: str = "tavily"
+    web_search_provider: str = "aliyun"
+    web_search_model: str = Field(default="qwen3.8-flash", min_length=1)
     tavily_api_key: SecretStr = Field(default=SecretStr(""), repr=False)
     tavily_base_url: str = "https://api.tavily.com"
 
@@ -95,8 +96,8 @@ class Settings(BaseSettings):
             raise ValueError("Text embeddings use the verified SiliconFlow provider")
         if self.text_embedding_dimension != 1024:
             raise ValueError("BGE-M3 text embeddings must stay at 1024 dimensions")
-        if self.web_search_provider != "tavily":
-            raise ValueError("Only the Tavily search adapter is implemented")
+        if self.web_search_provider not in {"aliyun", "tavily"}:
+            raise ValueError("Search provider must be aliyun or tavily")
         if min(self.cloud_daily_call_limit, self.cloud_daily_token_limit) < 0:
             raise ValueError("Internal limits cannot be negative")
         if self.cookie_session_name != "training_session" or self.cookie_csrf_name != "training_csrf":
@@ -119,7 +120,8 @@ class Settings(BaseSettings):
 
     @property
     def web_search_configured(self) -> bool:
-        return bool(self.web_search_enabled and self.tavily_api_key.get_secret_value())
+        key = self.dashscope_api_key if self.web_search_provider == "aliyun" else self.tavily_api_key
+        return bool(self.web_search_enabled and key.get_secret_value())
 
 
 @lru_cache

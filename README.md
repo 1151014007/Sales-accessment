@@ -55,7 +55,7 @@ cd backend && uv run python -m scripts.seed_demo
 | 本地生成 | `POSTGRES_PASSWORD` `DATABASE_URL` `TEST_DATABASE_URL` `SESSION_SECRET` `BOOTSTRAP_ADMIN_PASSWORD` | `configure_local.py` 首次随机生成，独立于其他项目 |
 | 聊天模型 | `DASHSCOPE_API_KEY` `DASHSCOPE_BASE_URL` `ANSWER_MODEL` | 沿用用户已验证的阿里 Token Plan 端点与 `qwen3.7-plus` |
 | 文本向量 | `TEXT_EMBEDDING_*` | 硅基流动 `BAAI/bge-m3`，1024 维（Settings 强校验） |
-| 联网搜索 | `WEB_SEARCH_ENABLED` `TAVILY_API_KEY` `TAVILY_BASE_URL` | **当前缺 Key**：界面明确提示“联网搜索未配置”，不假联网 |
+| 联网搜索 | `WEB_SEARCH_ENABLED` `WEB_SEARCH_PROVIDER=aliyun` `WEB_SEARCH_MODEL=qwen3.8-flash` | Responses 内置搜索，复用同一 `DASHSCOPE_API_KEY` 和端点；不需要另申请搜索 Key。Tavily 仅为可选替换 |
 | 云预算 | `CLOUD_ENABLED=false` `CLOUD_BULK_ENABLED=false` `CLOUD_DAILY_CALL_LIMIT=0` 等 | 默认全关；未知付费结果不自动重发，调用逐条落 `ai_calls` 账本 |
 | 业务默认 | `FIRST_EXAM_WAIT_HOURS=168` `RETAKE_WAIT_HOURS=24` `EXAM_ORIGINAL_COUNT=16` `EXAM_GENERATED_COUNT=4` 等 | 服务端固定检查，不接受客户端时间/数量 |
 
@@ -78,8 +78,8 @@ pwsh scripts/run-e2e-host.ps1
 
 # 真实云小样（显式执行、账本 .local/cloud-ledger.json、上限 文本4/向量2/搜索1）
 cd backend && uv run python -m scripts.smoke_cloud          # 1 向量 + 1 文本
-cd backend && uv run python -m scripts.smoke_cloud --search # 需 TAVILY_API_KEY，缺失时如实标记
-cd backend && uv run python -m scripts.smoke_cloud --only-search  # 补 Key 后只补搜索，不重复消费文本/向量
+cd backend && uv run python -m scripts.smoke_cloud --search # 默认阿里云原生联网，复用现有 Key
+cd backend && uv run python -m scripts.smoke_cloud --only-search  # 只验证搜索，不重复文本/向量；仍受累计小样限额约束
 
 # Docker 真实 worker 消费链路离线集成检查（独立探针库、Key 置空、零外发）
 pwsh scripts/verify_worker_docker.ps1
@@ -134,7 +134,8 @@ frontend/src/
 
 ## 已知边界
 
-- **联网搜索 Key 未提供**：Tavily 适配器与离线协议测试已完成；真实联网联调待用户补充 `TAVILY_API_KEY` 后执行 `smoke_cloud --search`。
+- 阿里云原生联网搜索已完成单次真实小样：`qwen3.8-flash` 返回已完成的 `web_search_call` 和真实来源；本次 2,764 tokens，服务商记录工具请求 1 次。原生接口未返回网页原文片段时留空，模型整理的摘要单独标记为待核实线索。小样不能代表所有场景的准确性或公司口径。
+- `WEB_SEARCH_ENABLED=true` 只配置搜索能力；默认 `CLOUD_ENABLED=false` 和日预算 0 仍会阻止应用中的付费 AI 任务。需要实际使用时，在本地 `.env` 开启云总开关并设置明确的日次数/token 预算后重建 API/worker；批量开关可继续关闭。
 - 浏览器 E2E 中 AI 任务由离线确定性替身驱动（产品代码路径真实，仅模型 HTTP 层离线）；真实模型小样由 `smoke_cloud.py` 显式执行并落盘账本。
 - 演示学员 `registered_at` 回溯 9 天属种子夹具（仅演示库）；168h/24h 边界在独立 `_test` 库由 pytest 严格验证，产品接口不接受客户端时间。
 - 首版不监考、不封锁题库浏览（按需求“题库自由看”）；不设自动通过分数线。

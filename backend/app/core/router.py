@@ -19,6 +19,7 @@ async def capabilities(request: Request, actor: Actor = Depends(get_actor)):
         "embedding": {"model": cfg.text_embedding_model, "dimension": cfg.text_embedding_dimension,
                       "configured": cfg.embedding_configured},
         "web_search": {"provider": cfg.web_search_provider, "enabled": cfg.web_search_enabled,
+                       "model": cfg.web_search_model if cfg.web_search_provider == "aliyun" else None,
                        "configured": cfg.web_search_configured},
         "exam": {
             "first_exam_wait_hours": cfg.first_exam_wait_hours,

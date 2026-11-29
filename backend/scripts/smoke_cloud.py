@@ -10,7 +10,7 @@
 
 用法：
   uv run python -m scripts.smoke_cloud               # 1 次向量 + 1 次文本
-  uv run python -m scripts.smoke_cloud --search      # 上述 + 1 次搜索（需要 TAVILY_API_KEY）
+  uv run python -m scripts.smoke_cloud --search      # 上述 + 1 次搜索（默认复用阿里云 Key）
   uv run python -m scripts.smoke_cloud --only-search # 只补搜索，不重跑文本/向量
 """
 import asyncio
@@ -88,13 +88,14 @@ def guard_budget(ledger: dict, cfg, category: str, count: int = 1):
                          f"上限 {limits[category]}（跨运行累计，含未决 dispatched）。不自动重发。")
 
 
-def reserve(ledger: dict, category: str) -> str:
+def reserve(ledger: dict, category: str, extra: dict | None = None) -> str:
     """外发前原子持久化派发记录；返回条目 ID。"""
     entry_id = uuid4().hex
     ledger[category]["sent"] += 1
     ledger["entries"].append({
         "id": entry_id, "kind": category, "state": "dispatched",
         "sent_at": datetime.now(timezone.utc).isoformat(),
+        **(extra or {}),
     })
     save_ledger(ledger)
     return entry_id
@@ -172,21 +173,34 @@ async def _step_text(cfg, ledger, run):
 async def _step_search(cfg, ledger, run):
     if not cfg.web_search_configured:
         run["steps"].append({"kind": "search", "state": "not_configured",
-                             "note": "TAVILY_API_KEY 缺失或 WEB_SEARCH_ENABLED=false；联网真实联调待补"})
+                             "note": "当前搜索供应商 Key 缺失或 WEB_SEARCH_ENABLED=false；未发送请求"})
         save_ledger(ledger)
         return
-    from app.providers.web_search import TavilySearch
+    from app.providers.web_search import create_search
 
     guard_budget(ledger, cfg, "search")
-    entry_id = reserve(ledger, "search")
+    metadata = {"provider": cfg.web_search_provider,
+                "model": cfg.web_search_model if cfg.web_search_provider == "aliyun" else None}
+    entry_id = reserve(ledger, "search", metadata)
     step = {"kind": "search", "entry_id": entry_id,
+            **metadata,
             "sent_at": datetime.now(timezone.utc).isoformat()}
-    search = TavilySearch(cfg)
+    response_file = f"search-response-{entry_id}.json"
+
+    def save_response(payload):
+        path = LEDGER_FILE.parent / response_file
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    search = create_search(cfg, response_sink=save_response)
     try:
         results = await search.search("服饰电商 七天无理由退货 行业惯例", max_results=3)
+        usage = getattr(results, "usage", {})
         resolve(ledger, "search", entry_id, "succeeded",
-                {"results": [{"title": r.title, "url": r.url} for r in results]})
-        step.update(state="succeeded",
+                {"results": [{"title": r.title, "url": r.url} for r in results],
+                 "usage": usage, "response_file": response_file if cfg.web_search_provider == "aliyun" else None})
+        step.update(state="succeeded", usage=usage,
                     results=[{"title": r.title, "url": r.url} for r in results])
     except asyncio.CancelledError:
         resolve(ledger, "search", entry_id, "unknown", {"note": "进程中断，结果未知"})
@@ -194,7 +208,9 @@ async def _step_search(cfg, ledger, run):
     except Exception as error:
         uncertain = getattr(error, "uncertain", False)
         state = "unknown" if uncertain else "failed"
-        resolve(ledger, "search", entry_id, state, {"error": str(error)[:200]})
+        resolve(ledger, "search", entry_id, state, {"error": str(error)[:200],
+                "usage": getattr(error, "usage", {}),
+                "response_file": response_file if (LEDGER_FILE.parent / response_file).exists() else None})
         step.update(state=state, error=str(error)[:200])
     finally:
         await search.http.aclose()
@@ -240,7 +256,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="真实云小样（显式执行、派发前落盘账本）")
     parser.add_argument("--search", action="store_true",
-                        help="在默认步骤后追加一次真实 Tavily 搜索（需 Key）")
+                        help="在默认步骤后追加一次真实搜索（默认复用阿里云 Key）")
     parser.add_argument("--only-search", action="store_true",
                         help="只补搜索步骤，不重跑文本/向量（补 Key 后使用，避免重复消费）")
     args = parser.parse_args()

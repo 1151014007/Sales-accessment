@@ -82,6 +82,10 @@ class JobService:
             "embedding_base": self.cfg.text_embedding_base_url,
             "embedding_model": self.cfg.text_embedding_model,
             "embedding_dim": self.cfg.text_embedding_dimension,
+            "search_provider": self.cfg.web_search_provider,
+            "search_model": self.cfg.web_search_model if self.cfg.web_search_provider == "aliyun" else None,
+            "search_base": (self.cfg.dashscope_base_url if self.cfg.web_search_provider == "aliyun"
+                            else self.cfg.tavily_base_url),
         })
 
     # --- 入队 ---------------------------------------------------------------

@@ -43,6 +43,26 @@ worker 为单并发轮询循环：启动时若数据库尚未就绪会记录连�
 - 未知调用由管理员在「AI 任务与调用」页人工结算（`not_charged` / `charged_no_result` + ≥12 字依据），写入 `audit_events`，不可改判。
 - 真实小样：`uv run python -m scripts.smoke_cloud [--search]`，上限文本 4 / 向量 2 / 搜索 1，账本 `.local/cloud-ledger.json` 跨运行累计，超限拒绝执行。
 
+### 阿里云原生联网搜索
+
+根目录 `.env` 的中文模板已经列出：
+
+```dotenv
+WEB_SEARCH_ENABLED=true
+WEB_SEARCH_PROVIDER=aliyun
+WEB_SEARCH_MODEL=qwen3.8-flash
+```
+
+搜索直接复用 `DASHSCOPE_API_KEY`，请求既有 `DASHSCOPE_BASE_URL` 下的 `/responses`；普通问答与出题仍用 `ANSWER_MODEL=qwen3.7-plus`。无需填写 `TAVILY_API_KEY`。若自行切换到 `WEB_SEARCH_PROVIDER=tavily`，才需要 Tavily 的 Key/地址。
+
+`CLOUD_ENABLED=false` 与日次数/token 预算 0 是保留的默认值：配置就绪不等于已允许后台付费任务。实际试用需要显式设置云总开关及日预算，再 `docker compose up -d --force-recreate api worker`；不必开启批量处理。模型/搜索配置变化会使先前排队任务失效，需明确发起新任务。
+
+只验证搜索使用 `uv run python -m scripts.smoke_cloud --only-search`。该命令是用户显式授权的小样入口，可在默认后台云关闭时运行，派发前写持久账本；不重复文本/向量调用，也不重置已消费额度。2026-11-29 搜索小样已使用 1/1，重复运行会被预算拒绝，不应删除账本绕过。
+
+每聊天轮最多发起一次搜索 HTTP 请求；一次 Responses 请求内可能含多次服务商工具调用，不能把 HTTP 次数当成工具计费硬封顶。记录完整 token/工具用量；超时与未知结果不自动重发。只有已完成搜索工具的结构化来源才可展示为引用，最多三条；模型摘要不冒充网页原文。无案例声明、出站脱敏和主管确认边界仍然适用。
+
+官方协议：[Token Plan 内置工具](https://help.aliyun.com/zh/model-studio/token-plan-personal-overview)、[Responses API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-responses)。
+
 ## 数据导入与备份
 
 - 资料导入：管理页上传 AI-DMP 导出 CSV（八列表头，UTF-8/BOM/引号/多行均可）或 JSON（≤10MiB）；预览确认幂等（file_hash）；原始文件存 `.local/imports/`。

@@ -114,8 +114,10 @@ def report(path: Path | None = None):
         if field in SECRET_FIELDS and present:
             label = f"已设置(len={len(values[field])})"
         print(f"  {field}: {label}")
-    print("== 待用户补充 ==")
-    print(f"  TAVILY_API_KEY: {'已设置' if values.get('TAVILY_API_KEY') else '缺失（联网搜索不可用，界面将提示未配置）'}")
+    print("== 联网搜索与云开关 ==")
+    provider = values.get("WEB_SEARCH_PROVIDER", "aliyun")
+    key_field = "DASHSCOPE_API_KEY" if provider == "aliyun" else "TAVILY_API_KEY"
+    print(f"  联网搜索: {provider}，{key_field} {'已设置' if values.get(key_field) else '缺失'}")
     print(f"  WEB_SEARCH_ENABLED: {values.get('WEB_SEARCH_ENABLED', 'false')}")
     print(f"  CLOUD_ENABLED: {values.get('CLOUD_ENABLED', 'false')}")
 

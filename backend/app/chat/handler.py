@@ -181,10 +181,12 @@ async def handle_chat_reply(ctx, lease, job: AIJob):
                 results = None
                 try:
                     results = await ctx.search.search(sanitized, max_results=3)
-                    await service.resolve_call(lease, call_id, "succeeded")
+                    await service.resolve_call(lease, call_id, "succeeded",
+                                               usage=getattr(results, "usage", None))
                 except WebSearchError as error:
                     await service.resolve_call(lease, call_id,
-                                               "unknown" if error.uncertain else "failed")
+                                               "unknown" if error.uncertain else "failed",
+                                               usage=error.usage)
                     web_status = "failed"
                 except Exception:
                     await service.resolve_call(lease, call_id, "unknown")
@@ -200,7 +202,8 @@ async def handle_chat_reply(ctx, lease, job: AIJob):
                             "published_at": r.published_at.isoformat() if r.published_at else None,
                         } for r in results]
                         advice = await _web_advice(ctx, lease, service, job, query, answer,
-                                                   web_citations)
+                                                   web_citations,
+                                                   search_summary=getattr(results, "summary", ""))
                         if advice is not None:
                             answer = advice
                             llm_calls = 2
@@ -224,7 +227,8 @@ async def handle_chat_reply(ctx, lease, job: AIJob):
     })
 
 
-async def _web_advice(ctx, lease, service, job, query, no_case_answer, web_citations):
+async def _web_advice(ctx, lease, service, job, query, no_case_answer, web_citations,
+                      search_summary=""):
     """no_case 分支的第 2 次 LLM：基于外部资料给有限建议；失败回退本地拼装。
 
     未知结果（超时/断连）记 unknown 保留核对依据；成功响应先持久化再解析。
@@ -242,7 +246,7 @@ async def _web_advice(ctx, lease, service, job, query, no_case_answer, web_citat
         messages = [
             {"role": "system", "content": WEB_ADVICE_SYSTEM},
             {"role": "user", "content": build_web_advice_prompt(query, web_citations,
-                                                                no_case_answer)},
+                                                                no_case_answer, search_summary)},
         ]
         try:
             response2 = await ctx.chat.complete(messages, request_key)

@@ -146,3 +146,26 @@ Docker 三镜像重建后 worker running / api healthy / web running；两浏览
 初次并行后端运行出现1次Windows回环数据库连接超时；该用例单独复跑及后续135项串行全套均通过。此处如实保留环境现象，没有修改或放宽业务断言。
 
 真实Tavily联网联调仍待搜索Key；本轮不调用真实模型，不将离线集成结果写成真实云业务链路已验收。原小样累计仍为文本1、向量1、搜索0。GitHub远端CI在提供仓库并推送后验证。
+
+## 13. 阿里云原生联网搜索（2026-11-29，替代上一节搜索缺项）
+
+用户确定继续使用现有阿里云 Key。搜索模型单独配置 `qwen3.8-flash`，同一 Token Plan 端点的 Responses 内置 `web_search`，无需新增 Tavily Key；普通问答/出题仍为 `qwen3.7-plus`。Tavily 适配器保留为可选替换。
+
+测试先于实现：新增协议/真实来源/不重试/Key 复用/配置哈希用例先失败，接线后通过；新增 smoke 用例先暴露原实现硬编码 Tavily，再验证派发前落账本和累计预算。真实响应显示工具只提供 URL 时，将模型摘要另作待核实线索，禁止把它写成网页原文；相应解析与提示词用例也经过失败→通过。
+
+| 检查 | 本轮实际结果 |
+| --- | --- |
+| 全套后端 | **151 passed / 87.56s**（原135项＋新增16项；真实独立测试库与随机 schema，禁止付费外网） |
+| 原独立回归 | **10 passed / 8.32s**；原用例未改动 |
+| 前端 | **18 passed**；TypeScript/Vite 构建成功，JS 324.15kB |
+| 静态/迁移 | Ruff 通过；Alembic check 无漂移（仍0007） |
+| 离线真实 worker 路径 | 原生搜索来源成功/缺失两种分支，固定无案例声明、引用及 token/工具用量写入 `ai_calls` |
+| 真实搜索小样 | 只运行 `smoke_cloud --only-search`；返回 completed `web_search_call` 与结构化来源；输入2368＋输出396＝**2764 tokens**，`tool_usage.web_search.num_requests=1` |
+| 本地运行 | API/worker 镜像已重建，均读取 `aliyun / qwen3.8-flash / configured=true`；db/API healthy、web/worker running，Web HTTP200 |
+| 发布/数据保护 | `verify_release` 全部通过；六张业务表内容摘要、已有账号文件、素材中心配置以及搜索三字段之外的环境字段均保持一致 |
+
+真实累计小样账本现在为**文本1 / 向量1 / 搜索1**，没有重跑文本/向量。原始搜索响应在被 Git 忽略的 `.local/search-response-<entry_id>.json`，先保存再解析；成功、失败及未知均占用累计额度，无自动重试。一次 Responses HTTP 请求可能包含多个供应商内部工具调用，本次实际返回1次；不把内部预算当供应商计费硬封顶。
+
+`CLOUD_ENABLED=false`、`CLOUD_BULK_ENABLED=false`、日次数/token 预算0继续保留，不让配置变更自动产生后台消费。本轮未重跑浏览器E2E/三轮交卷探针（上一节为最近一次证据，前端产品代码未改），也未对每一种真实业务提示词付费联调。
+
+独立回归首次从外部文件路径直接运行 pytest 时，因未指定项目配置/模块入口发生 `tests` 导入失败；改用 `uv run python -m pytest -c pyproject.toml <外部用例>` 后10项全通过，未修改用例或放宽断言。
