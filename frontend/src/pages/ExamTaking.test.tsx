@@ -113,7 +113,7 @@ describe('ExamTakingPage', () => {
     fireEvent.change(box, { target: { value: '必须保留的新答案' } })
     fireEvent.click(screen.getByRole('button', { name: /交卷/ }))
     await waitFor(() => {
-      expect(screen.getByText(/仍有答案保存失败/)).toBeTruthy()
+      expect(screen.getByText(/部分答案尚未保存成功/)).toBeTruthy()
     })
     expect(submitCalls).toBe(0)
     // 本地输入保留
@@ -231,6 +231,119 @@ describe('ExamTakingPage', () => {
     await waitFor(() => expect(puts.length).toBe(1))
     const body = puts[0] as { answers: { question_id: string; text_answer: string }[] }
     expect(body.answers[0].text_answer).toBe('失焦保存的内容')
+    vi.unstubAllGlobals()
+  })
+
+  it('持续 503：停止自动重试、保留输入并提供显式重试', async () => {
+    let puts = 0
+    let fail = true
+    let submitted = false
+    const putBodies: { text_answer?: string }[] = []
+    const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
+      if (url.endsWith('/auth/me')) return json({ id: 'u1', username: 'l1', display_name: '学员', role: 'learner', registered_at: '2026-11-20T00:00:00+00:00' })
+      if (url.includes('/answers') && options?.method === 'PUT') {
+        puts += 1
+        putBodies.push(JSON.parse(String(options.body)).answers[0])
+        if (fail) return json({ code: 'server_error', message: '持续失败' }, 503)
+        return json({ paper_version: 5, saved: 1 })
+      }
+      if (url.includes('/submit')) {
+        submitted = true
+        return json({ status: 'submitted', paper_version: 6,
+          objective: { correct_count: 1, total_count: 1, score: '60.00', max_score: '60.00' } })
+      }
+      if (url.endsWith('/exams/p1')) {
+        if (submitted) {
+          return json({ ...PAPER, paper: { ...PAPER.paper, status: 'submitted', paper_version: 6 },
+            objective: { correct_count: 1, total_count: 1, score: '60.00', max_score: '60.00' },
+            graded_count: 0, subjective_total: 1 })
+        }
+        return json(PAPER)
+      }
+      return json({}, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderPage()
+    const box = await waitFor(() => screen.getByRole('textbox'))
+    fireEvent.change(box, { target: { value: '发生错误也必须保留的答案' } })
+    fireEvent.blur(box)
+    await waitFor(() => expect(puts).toBeGreaterThanOrEqual(1))
+    await new Promise(resolve => setTimeout(resolve, 600))
+    const stoppedAt = puts
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(puts).toBe(stoppedAt)          // 请求次数停止增长
+    expect(puts).toBeLessThanOrEqual(2)   // 无界重试已被消除
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value)
+      .toBe('发生错误也必须保留的答案')     // 输入保留
+    expect(screen.getByText(/已停止自动重试/)).toBeTruthy()
+    // 交卷被阻止
+    fireEvent.click(screen.getByRole('button', { name: /交卷/ }))
+    await waitFor(() => expect(screen.getByText(/部分答案尚未保存成功/)).toBeTruthy())
+    // 显式重试：恢复后保存最新输入并可交卷
+    fail = false
+    fireEvent.click(screen.getByRole('button', { name: '重试保存' }))
+    await waitFor(() => expect(puts).toBe(stoppedAt + 1))
+    expect(putBodies[putBodies.length - 1].text_answer).toBe('发生错误也必须保留的答案')
+    await waitFor(() => expect(screen.queryByText(/已停止自动重试/)).toBeNull())
+    fireEvent.click(screen.getByRole('button', { name: /交卷/ }))
+    await waitFor(() => expect(screen.getByText(/60.00/)).toBeTruthy())
+    vi.unstubAllGlobals()
+  })
+
+  it('连续 409 版本冲突：有限自动重试后停止', async () => {
+    let puts = 0
+    const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
+      if (url.endsWith('/auth/me')) return json({ id: 'u1', username: 'l1', display_name: '学员', role: 'learner', registered_at: '2026-11-20T00:00:00+00:00' })
+      if (url.includes('/answers') && options?.method === 'PUT') {
+        puts += 1
+        return json({ code: 'version_conflict', message: '冲突' }, 409)
+      }
+      if (url.endsWith('/exams/p1')) return json(PAPER)
+      return json({}, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    renderPage()
+    const box = await waitFor(() => screen.getByRole('textbox'))
+    fireEvent.change(box, { target: { value: '冲突场景输入' } })
+    fireEvent.blur(box)
+    await waitFor(() => expect(puts).toBeGreaterThanOrEqual(1))
+    await waitFor(() => expect(screen.getByText(/已停止自动重试/)).toBeTruthy(), { timeout: 5000 })
+    await new Promise(resolve => setTimeout(resolve, 500))
+    const stoppedAt = puts
+    await new Promise(resolve => setTimeout(resolve, 500))
+    expect(puts).toBe(stoppedAt)   // 停止增长
+    expect(puts).toBeLessThanOrEqual(4)  // 首次 + 最多2次自动重试 + 余量
+    expect((screen.getByRole('textbox') as HTMLTextAreaElement).value).toBe('冲突场景输入')
+    vi.unstubAllGlobals()
+  })
+
+  it('离开页面后不再派发保存请求', async () => {
+    let puts = 0
+    const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
+      const json = (data: unknown, status = 200) =>
+        new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } })
+      if (url.endsWith('/auth/me')) return json({ id: 'u1', username: 'l1', display_name: '学员', role: 'learner', registered_at: '2026-11-20T00:00:00+00:00' })
+      if (url.includes('/answers') && options?.method === 'PUT') {
+        puts += 1
+        await new Promise(resolve => setTimeout(resolve, 300))
+        return json({ code: 'server_error', message: '失败' }, 503)
+      }
+      if (url.endsWith('/exams/p1')) return json(PAPER)
+      return json({}, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const view = renderPage()
+    const box = await waitFor(() => screen.getByRole('textbox'))
+    fireEvent.change(box, { target: { value: '卸载前输入' } })
+    fireEvent.blur(box)
+    await waitFor(() => expect(puts).toBe(1))
+    view.unmount()
+    await new Promise(resolve => setTimeout(resolve, 700))
+    expect(puts).toBe(1)  // 卸载后无新派发
     vi.unstubAllGlobals()
   })
 })

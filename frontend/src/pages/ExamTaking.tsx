@@ -44,8 +44,21 @@ export default function ExamTakingPage() {
   const confirmedRevRef = useRef<Record<string, number>>({})
   const retryRef = useRef<Record<string, number>>({})
   const terminalRef = useRef<Set<string>>(new Set())
+  // 明确失败（503/网络/冲突超限）后停止自动派发，等待用户显式重试
+  const stoppedRef = useRef<Set<string>>(new Set())
   const inflightRef = useRef<Map<string, Promise<void>>>(new Map())
+  const disposedRef = useRef(false)
   const versionRef = useRef(0)
+  const [retryNeeded, setRetryNeeded] = useState(false)
+
+  // 离开页面/切换试卷后停止旧保存链，不遗留递归重试
+  useEffect(() => {
+    disposedRef.current = false
+    return () => {
+      disposedRef.current = true
+      inflightRef.current.clear()
+    }
+  }, [paperId])
 
   const setLocal = (questionId: string, patch: Draft) => {
     revRef.current[questionId] = (revRef.current[questionId] || 0) + 1
@@ -75,25 +88,31 @@ export default function ExamTakingPage() {
 
   useEffect(() => { void load() }, [load])
 
-  /** 单题保存：携带本次修订序号；仅当该序号仍是最新时才清除 dirty。 */
-  const doSave = useCallback(async (questionId: string) => {
+  /** 单题保存结果：ok=已确认；ok_more=成功但仍有更新修订；conflict=有限自动重试；stop=停止派发。 */
+  type SaveResult = 'ok' | 'ok_more' | 'conflict' | 'stop'
+  const MAX_CONFLICT_RETRIES = 2
+
+  const doSave = useCallback(async (questionId: string): Promise<SaveResult> => {
     const rev = dirtyRevRef.current[questionId]
     const body = { ...draftRef.current[questionId] }
-    if (rev === undefined || !body) return
+    if (rev === undefined || !body) return 'ok'
     try {
       const result = await put<{ paper_version: number }>(`/exams/${paperId}/answers`, {
         expected_version: versionRef.current,
         answers: [{ question_id: questionId, ...body }],
       })
+      if (disposedRef.current) return 'stop'
       versionRef.current = result.paper_version
       confirmedRevRef.current[questionId] = rev
       retryRef.current[questionId] = 0
+      stoppedRef.current.delete(questionId)
       // 仅清除已被确认的那一版；在途期间的新输入保留并继续排队
       if (dirtyRevRef.current[questionId] === rev) {
         delete draftRef.current[questionId]
         delete dirtyRevRef.current[questionId]
         setDraft({ ...draftRef.current })
       }
+      if (stoppedRef.current.size === 0) setRetryNeeded(false)
       setSaveError('')
       setView(v => v && {
         ...v,
@@ -105,57 +124,74 @@ export default function ExamTakingPage() {
           ? { ...q, saved_answer: body.answer ?? q.saved_answer, saved_text: body.text_answer ?? q.saved_text }
           : q),
       })
+      return (dirtyRevRef.current[questionId] ?? rev) > rev ? 'ok_more' : 'ok'
     } catch (e) {
+      if (disposedRef.current) return 'stop'
       if (e instanceof ApiError && e.code === 'version_conflict') {
         const fresh = await load()
         if (fresh) versionRef.current = fresh.paper.paper_version
-        retryRef.current[questionId] = (retryRef.current[questionId] || 0) + 1
-        if ((retryRef.current[questionId] || 0) <= 2) {
-          setNotice('答案版本已在别处更新；已保留你的本地输入并将重试保存。')
-        } else {
-          setSaveError('存在未保存的修改（版本反复冲突），请重试保存后再交卷。')
+        const tries = (retryRef.current[questionId] = (retryRef.current[questionId] || 0) + 1)
+        if (tries <= MAX_CONFLICT_RETRIES) {
+          setNotice(`答案版本已在别处更新；已保留你的本地输入并将自动重试（第 ${tries}/${MAX_CONFLICT_RETRIES} 次）。`)
+          return 'conflict'
         }
-      } else if (e instanceof ApiError && e.code === 'paper_locked') {
+        stoppedRef.current.add(questionId)
+        setRetryNeeded(true)
+        setSaveError('版本反复冲突，已停止自动重试；你的输入已保留，请点击“重试保存”。')
+        return 'stop'
+      }
+      if (e instanceof ApiError && e.code === 'paper_locked') {
         terminalRef.current.add(questionId)
         setSaveError('试卷已交卷或已结束，本次修改无法保存；已保留你的本地输入。')
-      } else {
-        setSaveError(`保存失败：${e instanceof ApiError ? e.message : '网络错误'}；已保留本地输入，交卷前将重试。`)
+        return 'stop'
       }
+      stoppedRef.current.add(questionId)
+      setRetryNeeded(true)
+      setSaveError(`保存失败：${e instanceof ApiError ? e.message : '网络错误'}；已停止自动重试，`
+        + '你的输入已保留，请点击“重试保存”。')
+      return 'stop'
     }
   }, [paperId, load])
 
-  /** 在途保存完成后若仍有更新版本未确认，链式补存。 */
+  /** 仅在“成功且存在更新修订”或“有限冲突重试”时链式补存；失败即停止。 */
   const ensureSave = useCallback((questionId: string): Promise<void> => {
     const existing = inflightRef.current.get(questionId)
     if (existing) return existing
-    const promise = (async () => {
-      await doSave(questionId)
-    })().finally(() => {
+    const promise = doSave(questionId).then(result => {
       inflightRef.current.delete(questionId)
-      const dirty = dirtyRevRef.current[questionId] ?? 0
-      const confirmed = confirmedRevRef.current[questionId] ?? 0
-      if (dirty > confirmed && !terminalRef.current.has(questionId)) {
-        void ensureSave(questionId)
-      }
+      if (disposedRef.current) return
+      if (result === 'ok_more' || result === 'conflict') void ensureSave(questionId)
     })
     inflightRef.current.set(questionId, promise)
     return promise
   }, [doSave])
 
+  /** 用户显式重试：重新开始有限保存。 */
+  const retryAll = () => {
+    setSaveError('')
+    setNotice('')
+    setRetryNeeded(false)
+    stoppedRef.current.clear()
+    retryRef.current = {}
+    Object.keys(dirtyRevRef.current).forEach(k => {
+      if (!terminalRef.current.has(k)) void ensureSave(k)
+    })
+  }
+
   const submit = async (confirm: boolean) => {
     setError(''); setNotice('')
     setFlushing(true)
     try {
-      // 交卷前排空：直到所有最新修订都得到服务端确认（或有明确失败）
+      // 交卷前排空：仅对未停止的题目派发；遇到明确失败立即阻止交卷
       for (let guard = 0; guard < 8; guard++) {
-        const dirtyKeys = Object.keys(dirtyRevRef.current)
-          .filter(k => !terminalRef.current.has(k))
-        if (dirtyKeys.length === 0 && inflightRef.current.size === 0) break
-        dirtyKeys.forEach(k => ensureSave(k))
+        const activeKeys = Object.keys(dirtyRevRef.current)
+          .filter(k => !stoppedRef.current.has(k) && !terminalRef.current.has(k))
+        if (activeKeys.length === 0 && inflightRef.current.size === 0) break
+        activeKeys.forEach(k => ensureSave(k))
         await Promise.allSettled([...inflightRef.current.values()])
       }
       if (Object.keys(dirtyRevRef.current).length > 0) {
-        setError('仍有答案保存失败（见上方提示）。已保留你的输入，请重试保存后再交卷。')
+        setError('部分答案尚未保存成功（见上方提示）。请点击“重试保存”，全部确认后再交卷。')
         return
       }
       await post(`/exams/${paperId}/submit`, {
@@ -219,7 +255,14 @@ export default function ExamTakingPage() {
         </div>
       </div>
       {error && <div className="alert error" role="alert">{error}</div>}
-      {saveError && <div className="alert warn" role="alert">{saveError}</div>}
+      {saveError && (
+        <div className="alert warn" role="alert">
+          {saveError}
+          {retryNeeded && (
+            <button className="btn sm" style={{ marginLeft: 8 }} onClick={retryAll}>重试保存</button>
+          )}
+        </div>
+      )}
       {notice && <div className="alert info">{notice}</div>}
 
       {view.objective && !editable && (
